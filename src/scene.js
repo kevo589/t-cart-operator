@@ -1320,7 +1320,7 @@ export class FactoryScene {
       const orderSheetsRemaining = Math.max(0, totalJobSheets - f.boxesFedInJob);
       const sheetsStillNeeded = Math.max(0, orderSheetsRemaining - f.hopperSheets);
       const stacksNeeded = Math.ceil(sheetsStillNeeded / f.requiredGrade.stackSheets);
-      const isOrderDone = f.state !== 'CHANGEOVER' && stacksNeeded === 0;
+      const isOrderDone = f.state !== 'CHANGEOVER' && f.state !== 'JAMMED' && stacksNeeded === 0;
 
       const rfMatch = engine.hasRfScanner &&
         stacksNeeded > 0 &&
@@ -1344,9 +1344,15 @@ export class FactoryScene {
         if (f.state === 'CHANGEOVER') {
           stEl.className = 'hmi-status wash';
           stEl.textContent = `WASH ${f.changeoverTimer.toFixed(1)}s`;
+        } else if (f.state === 'JAMMED') {
+          stEl.className = 'hmi-status jam';
+          stEl.textContent = 'JAM! [E]';
         } else if (stacksNeeded === 0) {
+          const baseRate = CONFIG.FLEXO.BOXES_PER_SEC_BASE * (1 + (engine.shiftNumber - 1) * 0.04);
+          const effectiveRate = baseRate * (f.isRush ? CONFIG.RUSH.SPEED_MULTIPLIER : 1);
+          const estSecLeft = Math.max(1, Math.ceil(orderSheetsRemaining / effectiveRate));
           stEl.className = 'hmi-status done';
-          stEl.textContent = 'DONE ✓';
+          stEl.textContent = `FULL ${estSecLeft}s`;
         } else {
           stEl.className = 'hmi-status need';
           stEl.textContent = `NEED: ${stacksNeeded}`;

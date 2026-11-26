@@ -380,6 +380,7 @@ body.touch-visible #scada-bottom-ticker {
 .hmi-status.need { color: #fde047; }
 .hmi-status.done { color: var(--accent-green); }
 .hmi-status.wash { color: var(--accent-blue); }
+.hmi-status.jam { color: #f87171; }
 
 .hmi-sub-group {
   display: flex;
