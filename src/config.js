@@ -194,8 +194,40 @@ export const CONFIG = {
     ]
   },
 
-  // 10 Upgrades Catalog
+  // 14 Upgrades Catalog
   UPGRADES: [
+    {
+      id: 'corr_speed',
+      name: 'Corrugator Drive Servo',
+      maxLevel: 3,
+      costs: [130, 260, 440],
+      desc: 'Boosts Corrugator knife & wet-end speed (+15%/lvl) to fill WIP stock faster.',
+      effectText: (lvl) => `Speed: +${lvl * 15}%`
+    },
+    {
+      id: 'corr_stacker',
+      name: 'Extended Dry-End Stacker',
+      maxLevel: 2,
+      costs: [150, 320],
+      desc: 'Unlocks Dual-Knife split early, adds +2 stacker slots/lvl, and extends creep grace.',
+      effectText: (lvl) => lvl === 0 ? 'Base Capacity (4/6 Slots)' : lvl === 1 ? 'Dual-Knife • 8 Slots • 6.5s Creep' : 'Dual-Knife • 10 Slots • 8s Creep'
+    },
+    {
+      id: 'corr_steam',
+      name: 'Auto-Steam Moisture Control',
+      maxLevel: 3,
+      costs: [120, 250, 420],
+      desc: 'Stabilizes hot-plate steam & adhesive to slash warped board sheets.',
+      effectText: (lvl) => `Warp Risk: -${[0, 30, 60, 85][lvl] || 0}%`
+    },
+    {
+      id: 'corr_scheduler',
+      name: 'Smart Dry-End Scheduler',
+      maxLevel: 2,
+      costs: [140, 290],
+      desc: 'Expands Corrugator manual request queue (3→4→5) & WIP Par-Stock target (3→4→5).',
+      effectText: (lvl) => `Req Queue: ${3 + lvl} • Par Target: ${3 + lvl}`
+    },
     {
       id: 'cart_speed',
       name: 'Cart Drive Motor',

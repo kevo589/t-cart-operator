@@ -43,6 +43,12 @@ export class SimulationEngine {
     this.corrugator = {
       cycleTimer: 0,
       cycleDuration: CONFIG.CORRUGATOR.BASE_CYCLE_TIME,
+      speedMult: 1.0,
+      warpReduction: 0,
+      creepBuffer: CONFIG.CORRUGATOR.CREEP_SPEED_BUFFER,
+      maxLineupSize: 3,
+      maxManualRequests: CONFIG.CORRUGATOR.MAX_MANUAL_REQUESTS,
+      parStockTarget: CONFIG.CORRUGATOR.PAR_STOCK_TARGET,
       upperQueue: [],
       lowerQueue: [],
       upcomingLineup: [],
@@ -227,15 +233,31 @@ export class SimulationEngine {
     const platesLvl = this.upgrades.quick_plates || 0;
     this.changeoverDuration = Math.max(2.5, CONFIG.FLEXO.CHANGEOVER_TIME_BASE * (1 - platesLvl * 0.20));
 
-    // Dynamic Corrugator Pacing
+    // Dynamic Corrugator Pacing + Corrugator Upgrades
+    const corrSpeedLvl = this.upgrades.corr_speed || 0;
+    const corrStackerLvl = this.upgrades.corr_stacker || 0;
+    const corrSteamLvl = this.upgrades.corr_steam || 0;
+    const corrSchedLvl = this.upgrades.corr_scheduler || 0;
+
+    this.corrugator.speedMult = 1 + corrSpeedLvl * 0.15;
+    this.corrugator.warpReduction = [0, 0.30, 0.60, 0.85][Math.min(3, corrSteamLvl)] || 0;
+    this.corrugator.creepBuffer = CONFIG.CORRUGATOR.CREEP_SPEED_BUFFER + (corrStackerLvl >= 2 ? 3.0 : corrStackerLvl >= 1 ? 1.5 : 0);
+    this.corrugator.maxLineupSize = 3 + corrSchedLvl;
+    this.corrugator.maxManualRequests = CONFIG.CORRUGATOR.MAX_MANUAL_REQUESTS + corrSchedLvl;
+    this.corrugator.parStockTarget = CONFIG.CORRUGATOR.PAR_STOCK_TARGET + corrSchedLvl;
+
     const shiftScale = Math.pow(CONFIG.CORRUGATOR.CYCLE_SCALE_PER_SHIFT, this.shiftNumber - 1);
     const lineScale = 1 + (unlockedFlexos - 2) * 0.45;
-    this.corrugator.cycleDuration = Math.max(CONFIG.CORRUGATOR.MIN_CYCLE_TIME, (CONFIG.CORRUGATOR.BASE_CYCLE_TIME * shiftScale) / lineScale);
+    this.corrugator.cycleDuration = Math.max(
+      CONFIG.CORRUGATOR.MIN_CYCLE_TIME,
+      (CONFIG.CORRUGATOR.BASE_CYCLE_TIME * shiftScale) / (lineScale * this.corrugator.speedMult)
+    );
 
-    this.corrugator.isDualKnife = this.shiftNumber >= CONFIG.CORRUGATOR.DUAL_KNIFE_UNLOCK_SHIFT || unlockedFlexos >= 4;
-    this.corrugator.maxCapacity = this.corrugator.isDualKnife
+    this.corrugator.isDualKnife = corrStackerLvl >= 1 || this.shiftNumber >= CONFIG.CORRUGATOR.DUAL_KNIFE_UNLOCK_SHIFT || unlockedFlexos >= 4;
+    const baseCap = this.corrugator.isDualKnife
       ? CONFIG.CORRUGATOR.MAX_QUEUE_CAPACITY_DUAL
       : CONFIG.CORRUGATOR.MAX_QUEUE_CAPACITY;
+    this.corrugator.maxCapacity = baseCap + corrStackerLvl * 2;
   }
 
   initFlexos() {
@@ -331,9 +353,11 @@ export class SimulationEngine {
     const grade = CONFIG.BOARD_GRADES[gradeCode];
     if (!grade || grade.minShift > this.shiftNumber) return false;
 
+    const maxRequests = this.corrugator.maxManualRequests || CONFIG.CORRUGATOR.MAX_MANUAL_REQUESTS;
+    const maxLineup = this.corrugator.maxLineupSize || 3;
     const currentManualCount = this.corrugator.upcomingLineup.filter(s => s.isManualReq).length;
-    if (currentManualCount >= CONFIG.CORRUGATOR.MAX_MANUAL_REQUESTS) {
-      this.addPopup('MAX 3 REQUESTS QUEUED', CONFIG.BAYS[0].center, 3.0, CONFIG.WORLD.STACKER_Z, '#fb923c', 0.9);
+    if (currentManualCount >= maxRequests) {
+      this.addPopup(`MAX ${maxRequests} REQUESTS QUEUED`, CONFIG.BAYS[0].center, 3.0, CONFIG.WORLD.STACKER_Z, '#fb923c', 0.9);
       Audio.playWrongGrade();
       return false;
     }
@@ -346,11 +370,11 @@ export class SimulationEngine {
       createdAt: this.shiftTimer
     };
 
-    // Replace the first non-manual item in the 3-stack lineup so the requested grade shows immediately
+    // Replace the first non-manual item in the lineup so the requested grade shows immediately
     const replaceIdx = this.corrugator.upcomingLineup.findIndex(s => !s.isManualReq);
     if (replaceIdx !== -1) {
       this.corrugator.upcomingLineup[replaceIdx] = reqStack;
-    } else if (this.corrugator.upcomingLineup.length < 3) {
+    } else if (this.corrugator.upcomingLineup.length < maxLineup) {
       this.corrugator.upcomingLineup.push(reqStack);
     }
 
@@ -360,16 +384,18 @@ export class SimulationEngine {
   }
 
   refillLineup() {
-    while (this.corrugator.upcomingLineup.length < 3) {
+    const maxLineup = this.corrugator.maxLineupSize || 3;
+    while (this.corrugator.upcomingLineup.length < maxLineup) {
       this.corrugator.upcomingLineup.push(this.decideNextCorrugatorStack());
     }
   }
 
   // Par-Stock Corrugator Director
   decideNextCorrugatorStack() {
-    const warpedChance = (this.activeEvent && this.activeEvent.type === 'WARPED_RUN')
+    const baseWarpedChance = (this.activeEvent && this.activeEvent.type === 'WARPED_RUN')
       ? CONFIG.CORRUGATOR.WARPED_CHANCE_EVENT
       : CONFIG.CORRUGATOR.WARPED_CHANCE_BASE;
+    const warpedChance = baseWarpedChance * (1 - (this.corrugator.warpReduction || 0));
 
     if (Math.random() < warpedChance) {
       const g = this.getRandomUnlockedGrade();
@@ -425,15 +451,16 @@ export class SimulationEngine {
       }
     }
 
-    // Priority 3: WIP Par-Stock Building (target 3 stacks per unlocked grade, lowest first)
+    // Priority 3: WIP Par-Stock Building (target 3..5 stacks per unlocked grade, lowest first)
     const wipCounts = this.getWipStockByGrade();
     const unlockedGrades = this.getUnlockedGrades();
+    const parTarget = this.corrugator.parStockTarget || CONFIG.CORRUGATOR.PAR_STOCK_TARGET;
     const belowPar = unlockedGrades
       .map(g => ({
         grade: g,
         totalQueued: (wipCounts[g.code] || 0) + (stackCounts[g.code] || 0)
       }))
-      .filter(entry => entry.totalQueued < CONFIG.CORRUGATOR.PAR_STOCK_TARGET)
+      .filter(entry => entry.totalQueued < parTarget)
       .sort((a, b) => a.totalQueued - b.totalQueued);
 
     if (belowPar.length > 0) {
@@ -768,7 +795,8 @@ export class SimulationEngine {
 
     if (isFull) {
       this.corrugator.creepTimer += dt;
-      if (this.corrugator.creepTimer <= CONFIG.CORRUGATOR.CREEP_SPEED_BUFFER) {
+      const creepGrace = this.corrugator.creepBuffer || CONFIG.CORRUGATOR.CREEP_SPEED_BUFFER;
+      if (this.corrugator.creepTimer <= creepGrace) {
         this.corrugator.isCreepSpeed = true;
         this.corrugator.isDryEndStop = false;
       } else {
@@ -1618,6 +1646,7 @@ export class SimulationEngine {
     this.cash -= cost;
     this.upgrades[upgradeId] = currentLvl + 1;
     this.applyUpgrades();
+    this.refillLineup();
     this.persistSaveData();
     Audio.playUpgradePurchase();
     return true;

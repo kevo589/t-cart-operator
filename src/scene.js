@@ -1148,7 +1148,7 @@ export class FactoryScene {
 
   updateCorrugatorVisuals(engine, dt) {
     if (engine.isShiftRunning && !engine.isPaused && !engine.corrugator.isDryEndStop && engine.corrugator.pausedTimer <= 0) {
-      this.textures.kraftWeb.offset.y -= dt * 0.4;
+      this.textures.kraftWeb.offset.y -= dt * 0.4 * (engine.corrugator.speedMult || 1);
     }
 
     this.corrDivider.visible = engine.corrugator.isDualKnife;
@@ -1157,25 +1157,26 @@ export class FactoryScene {
     const cz = CONFIG.WORLD.STACKER_Z + 0.85;
 
     if (engine.corrugator.isDualKnife) {
-      engine.corrugator.upperQueue.slice(0, 3).forEach((s, idx) => {
+      engine.corrugator.upperQueue.slice(0, 5).forEach((s, idx) => {
         const sx = cx - 0.8;
-        const sz = cz - idx * 0.45;
-        const sy = 0.65 + idx * 0.02;
+        const sz = cz - (idx % 3) * 0.45;
+        const sy = 0.65 + (idx >= 3 ? 0.68 : idx * 0.02);
         this.borrowStackMesh(s, sx, sy, sz);
         if (s.isWarped) this.placeWarpedBadge(sx, sy + 1.05, sz);
       });
-      engine.corrugator.lowerQueue.slice(0, 3).forEach((s, idx) => {
+      engine.corrugator.lowerQueue.slice(0, 5).forEach((s, idx) => {
         const sx = cx + 0.8;
-        const sz = cz - idx * 0.45;
-        const sy = 0.65 + idx * 0.02;
+        const sz = cz - (idx % 3) * 0.45;
+        const sy = 0.65 + (idx >= 3 ? 0.68 : idx * 0.02);
         this.borrowStackMesh(s, sx, sy, sz);
         if (s.isWarped) this.placeWarpedBadge(sx, sy + 1.05, sz);
       });
     } else {
-      engine.corrugator.upperQueue.slice(0, 4).forEach((s, idx) => {
+      engine.corrugator.upperQueue.slice(0, 8).forEach((s, idx) => {
         const sx = cx + (idx % 2 === 0 ? -0.45 : 0.45);
-        const sz = cz - Math.floor(idx / 2) * 0.5;
-        const sy = 0.65 + (idx >= 2 ? 0.65 : 0);
+        const sz = cz - (Math.floor(idx / 2) % 2) * 0.5;
+        const tier = Math.floor(idx / 4);
+        const sy = 0.65 + tier * 0.88;
         this.borrowStackMesh(s, sx, sy, sz);
         if (s.isWarped) this.placeWarpedBadge(sx, sy + 1.05, sz);
       });
@@ -1195,9 +1196,10 @@ export class FactoryScene {
     qEl.className = `hmi-status ${engine.corrugator.isDryEndStop ? 'wash' : 'need'}`;
     qEl.style.color = engine.corrugator.isDryEndStop ? '#f87171' : engine.corrugator.isCreepSpeed ? '#fbbf24' : '#fde047';
 
-    // Lineup 3-stack preview pills (blue REQ ring when manually requested!)
+    // Lineup preview pills (3 base, up to 5 with Smart Dry-End Scheduler; blue REQ ring when manual)
+    const maxLineup = engine.corrugator.maxLineupSize || 3;
     const lineupEl = this.corrPlate.querySelector('[data-role="lineup"]');
-    const lineupHtml = engine.corrugator.upcomingLineup.slice(0, 3).map((item) => {
+    const lineupHtml = engine.corrugator.upcomingLineup.slice(0, maxLineup).map((item) => {
       if (item.isWarped) return `<span class="grade-pill grade-warped">!</span>`;
       const reqCls = item.isManualReq ? ' is-req' : '';
       return `<span class="grade-pill grade-${item.grade.code}${reqCls}">${item.grade.code}</span>`;
@@ -1228,7 +1230,7 @@ export class FactoryScene {
     } else if (engine.corrugator.isCreepSpeed) {
       alertEl.style.display = 'block';
       alertEl.className = 'corrugator-alert creep';
-      const rem = Math.max(0, CONFIG.CORRUGATOR.CREEP_SPEED_BUFFER - engine.corrugator.creepTimer);
+      const rem = Math.max(0, (engine.corrugator.creepBuffer || CONFIG.CORRUGATOR.CREEP_SPEED_BUFFER) - engine.corrugator.creepTimer);
       alertEl.textContent = `CREEP (${rem.toFixed(1)}s)`;
     } else {
       alertEl.style.display = 'none';

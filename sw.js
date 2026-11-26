@@ -1,5 +1,5 @@
 // Service Worker for T-Cart Operator 3D (Offline PWA + CDN caching)
-const CACHE_NAME = 'tcart-operator-3d-v4';
+const CACHE_NAME = 'tcart-operator-3d-v5';
 
 const LOCAL_PRECACHE_URLS = [
   './',

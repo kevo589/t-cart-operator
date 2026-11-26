@@ -145,13 +145,13 @@ canvas#webgl-canvas {
 
 .backlog-slots {
   display: flex;
-  gap: 3px;
+  gap: 2px;
   align-items: center;
 }
 
 .backlog-slot {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
   border-radius: 3px;
   border: 1px solid rgba(148, 163, 184, 0.35);
   background: rgba(15, 20, 27, 0.8);
