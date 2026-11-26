@@ -1,38 +1,39 @@
-// Service Worker for T-Cart Operator (PWA offline caching)
-const CACHE_NAME = 'tcart-operator-v2';
+// Service Worker for T-Cart Operator 3D (Offline PWA + CDN caching)
+const CACHE_NAME = 'tcart-operator-3d-v4';
 
-const PRECACHE_URLS = [
+const LOCAL_PRECACHE_URLS = [
   './',
   './index.html',
   './style.css',
   './manifest.json',
-  './src/audio.js',
   './src/config.js',
+  './src/textures.js',
+  './src/scene.js',
+  './src/audio.js',
   './src/engine.js',
-  './src/main.js',
-  './src/renderer.js',
-  './src/sprites.js',
   './src/ui.js',
-  './assets/baler.jpg',
-  './assets/bg_factory.jpg',
-  './assets/corrugator.jpg',
-  './assets/flexo.jpg',
-  './assets/stack_doublewall.jpg',
-  './assets/stack_kraft.jpg',
-  './assets/stack_warped.jpg',
-  './assets/stack_whitetop.jpg',
-  './assets/tcart_single.jpg',
-  './assets/tcart_twin.jpg',
+  './src/main.js',
   './assets/icon-192.png',
   './assets/icon-512.png',
   './assets/apple-touch-icon.png'
 ];
 
+const CDN_PRECACHE_URLS = [
+  'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js'
+];
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME)
-      .then((cache) => cache.addAll(PRECACHE_URLS))
-      .then(() => self.skipWaiting())
+    caches.open(CACHE_NAME).then(async (cache) => {
+      await cache.addAll(LOCAL_PRECACHE_URLS);
+      await Promise.allSettled(
+        CDN_PRECACHE_URLS.map((url) =>
+          fetch(url, { mode: 'cors' }).then((res) => {
+            if (res && res.ok) return cache.put(url, res);
+          })
+        )
+      );
+    }).then(() => self.skipWaiting())
   );
 });
 
@@ -51,13 +52,12 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  // Only handle GET requests
   if (event.request.method !== 'GET') return;
 
   const url = new URL(event.request.url);
 
-  // Asset files: Cache-first, fall back to network
-  if (url.pathname.includes('/assets/')) {
+  // Cache-first for static icons & pinned Three.js CDN module
+  if (url.pathname.includes('/assets/') || url.hostname === 'cdn.jsdelivr.net') {
     event.respondWith(
       caches.match(event.request).then((cachedResponse) => {
         if (cachedResponse) {
@@ -75,7 +75,7 @@ self.addEventListener('fetch', (event) => {
       })
     );
   } else {
-    // HTML / CSS / JS code: Network-first, fall back to cache
+    // Network-first for HTML / CSS / JS application shell
     event.respondWith(
       fetch(event.request)
         .then((networkResponse) => {
@@ -87,9 +87,7 @@ self.addEventListener('fetch', (event) => {
           }
           return networkResponse;
         })
-        .catch(() => {
-          return caches.match(event.request);
-        })
+        .catch(() => caches.match(event.request))
     );
   }
 });

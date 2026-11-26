@@ -1,4 +1,4 @@
-// audio.js - Procedural WebAudio Synthesizer for 16-bit industrial soundscape
+// audio.js - Procedural WebAudio Industrial Soundscape for T-Cart Operator 3D
 
 let audioCtx = null;
 let masterGain = null;
@@ -417,4 +417,47 @@ export function playEventAlert() {
     osc.start(t + idx * 0.12);
     osc.stop(t + idx * 0.12 + 0.22);
   });
+}
+
+// 12. Hot Rush Order siren chime (urgent industrial 3-tone gold alert)
+export function playRushSiren() {
+  if (!audioCtx || isMuted) return;
+  initAudio();
+  const t = audioCtx.currentTime;
+
+  [587.33, 880, 1174.66].forEach((freq, idx) => {
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(freq, t + idx * 0.11);
+
+    gain.gain.setValueAtTime(0.24, t + idx * 0.11);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + idx * 0.11 + 0.28);
+
+    osc.connect(gain);
+    gain.connect(masterGain);
+    osc.start(t + idx * 0.11);
+    osc.stop(t + idx * 0.11 + 0.3);
+  });
+}
+
+// 13. Manual Corrugator Grade Request HMI click
+export function playRequestClick() {
+  if (!audioCtx || isMuted) return;
+  initAudio();
+  const t = audioCtx.currentTime;
+
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(920, t);
+  osc.frequency.exponentialRampToValueAtTime(1240, t + 0.05);
+
+  gain.gain.setValueAtTime(0.16, t);
+  gain.gain.exponentialRampToValueAtTime(0.001, t + 0.06);
+
+  osc.connect(gain);
+  gain.connect(masterGain);
+  osc.start(t);
+  osc.stop(t + 0.07);
 }

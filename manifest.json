@@ -1,13 +1,13 @@
 {
-  "name": "T-Cart Operator",
-  "short_name": "T-Cart",
-  "description": "16-bit industrial corrugated box plant simulation game",
+  "name": "T-Cart Operator 3D",
+  "short_name": "T-Cart 3D",
+  "description": "3D WebGL corrugated box plant simulation game",
   "start_url": "./index.html",
   "scope": "./",
   "display": "fullscreen",
   "orientation": "landscape",
-  "background_color": "#121315",
-  "theme_color": "#16191d",
+  "background_color": "#12161c",
+  "theme_color": "#12161c",
   "icons": [
     {
       "src": "./assets/icon-192.png",

@@ -1,17 +1,21 @@
-// ui.js - DOM Overlay management for Title, Shift Summary, Shop, and Pause Menus
+// ui.js - SCADA Top HUD, Contextual Bottom Ticker, Graphics Quality & Modal Management
 
 import { CONFIG } from './config.js';
 import * as Audio from './audio.js';
 
 export class UIManager {
-  constructor(engine, callbacks) {
+  constructor(engine, scene, callbacks) {
     this.engine = engine;
+    this.scene = scene;
     this.callbacks = callbacks || {};
 
     this.previousScreenBeforeShop = 'title';
+    this._hudCache = {};
 
     this.cacheDomElements();
     this.bindEvents();
+    this.syncSoundLabels();
+    this.syncGraphicsLabels();
     this.updateSaveStatus();
   }
 
@@ -25,12 +29,14 @@ export class UIManager {
     this.btnContinueGame = document.getElementById('btn-continue-game');
     this.btnOpenShopTitle = document.getElementById('btn-open-shop-title');
     this.btnResetSave = document.getElementById('btn-reset-save');
+    this.btnTitleGfx = document.getElementById('btn-title-gfx');
     this.saveStatusText = document.getElementById('save-status');
 
     this.summaryShiftTitle = document.getElementById('summary-shift-title');
     this.statBoxesShipped = document.getElementById('stat-boxes-shipped');
     this.statGrossRev = document.getElementById('stat-gross-rev');
     this.statJobBonuses = document.getElementById('stat-job-bonuses');
+    this.statRushCompleted = document.getElementById('stat-rush-completed');
     this.statRushBonuses = document.getElementById('stat-rush-bonuses');
     this.statBalerBonuses = document.getElementById('stat-baler-bonuses');
     this.statDowntimePen = document.getElementById('stat-downtime-pen');
@@ -58,25 +64,49 @@ export class UIManager {
 
     this.btnResumeGame = document.getElementById('btn-resume-game');
     this.btnPauseShop = document.getElementById('btn-pause-shop');
+    this.btnPauseGfx = document.getElementById('btn-pause-gfx');
     this.btnToggleSound = document.getElementById('btn-toggle-sound');
     this.btnQuitTitle = document.getElementById('btn-quit-title');
 
+    this.quickGfxBtn = document.getElementById('quick-gfx-btn');
     this.quickMuteBtn = document.getElementById('quick-mute-btn');
     this.quickPauseBtn = document.getElementById('quick-pause-btn');
-    this.touchControls = document.getElementById('touch-controls');
+
+    // Live SCADA HUD elements
+    this.hudShiftNum = document.getElementById('hud-shift-num');
+    this.hudClock = document.getElementById('hud-clock');
+    this.hudCash = document.getElementById('hud-cash');
+    this.hudOee = document.getElementById('hud-oee');
+    this.hudBacklogSlots = document.getElementById('hud-backlog-slots');
+    this.hudWipStock = document.getElementById('hud-wip-stock');
+
+    this.eventBanner = document.getElementById('event-banner');
+    this.eventBannerTitle = document.getElementById('event-banner-title');
+    this.eventBannerDesc = document.getElementById('event-banner-desc');
+    this.bayPrompt = document.getElementById('bay-prompt');
   }
 
   bindEvents() {
-    // Title Start Button: Prompts confirmation if existing career progress exists
     this.btnStartGame.addEventListener('click', () => {
       Audio.initAudio();
       const data = this.engine.saveData;
       const hasProgress = data && (data.shiftNumber > 1 || data.cash > 0 || Object.values(data.upgrades || {}).some(v => v > 0));
 
+      if (hasProgress && !this._confirmNewShiftArmed) {
+        this._confirmNewShiftArmed = true;
+        this.btnStartGame.textContent = 'CONFIRM FRESH SHIFT 1?';
+        clearTimeout(this._confirmNewShiftTimer);
+        this._confirmNewShiftTimer = setTimeout(() => {
+          this._confirmNewShiftArmed = false;
+          this.btnStartGame.textContent = 'START NEW SHIFT';
+        }, 3000);
+        return;
+      }
+
       if (hasProgress) {
-        if (!confirm('Start a fresh career at Shift 1? This will reset your current shift progress and upgrades.')) {
-          return;
-        }
+        this._confirmNewShiftArmed = false;
+        this.btnStartGame.textContent = 'START NEW SHIFT';
+        clearTimeout(this._confirmNewShiftTimer);
         this.engine.resetSaveData();
       }
 
@@ -86,7 +116,6 @@ export class UIManager {
       }
     });
 
-    // Continue existing career shift
     this.btnContinueGame.addEventListener('click', () => {
       Audio.initAudio();
       this.hideAllModals();
@@ -103,13 +132,23 @@ export class UIManager {
     });
 
     this.btnResetSave.addEventListener('click', () => {
-      if (confirm('Are you sure you want to reset all shift progress, cash, and upgrades?')) {
-        this.engine.resetSaveData();
-        this.updateSaveStatus();
+      if (!this._confirmResetArmed) {
+        this._confirmResetArmed = true;
+        this.btnResetSave.textContent = 'CLICK AGAIN TO RESET';
+        clearTimeout(this._confirmResetTimer);
+        this._confirmResetTimer = setTimeout(() => {
+          this._confirmResetArmed = false;
+          this.btnResetSave.textContent = 'RESET DATA';
+        }, 3000);
+        return;
       }
+      this._confirmResetArmed = false;
+      this.btnResetSave.textContent = 'RESET DATA';
+      clearTimeout(this._confirmResetTimer);
+      this.engine.resetSaveData();
+      this.updateSaveStatus();
     });
 
-    // Summary buttons
     this.btnOpenShopSummary.addEventListener('click', () => {
       this.previousScreenBeforeShop = 'summary';
       this.openShop();
@@ -123,7 +162,6 @@ export class UIManager {
       }
     });
 
-    // Shop close button: Refreshes total bank balance when returning to summary
     this.btnCloseShop.addEventListener('click', () => {
       this.modalShop.classList.remove('active');
       if (this.previousScreenBeforeShop === 'title') {
@@ -139,7 +177,6 @@ export class UIManager {
       }
     });
 
-    // Pause menu buttons
     this.btnResumeGame.addEventListener('click', () => {
       this.engine.isPaused = false;
       this.modalPause.classList.remove('active');
@@ -163,7 +200,17 @@ export class UIManager {
       this.updateSaveStatus();
     });
 
-    // Quick bar buttons
+    const toggleGfx = () => {
+      if (!this.scene) return;
+      const nextMode = this.scene.qualityMode === 'high' ? 'perf' : 'high';
+      this.scene.setQualityMode(nextMode);
+      this.syncGraphicsLabels();
+    };
+
+    if (this.quickGfxBtn) this.quickGfxBtn.addEventListener('click', toggleGfx);
+    if (this.btnTitleGfx) this.btnTitleGfx.addEventListener('click', toggleGfx);
+    if (this.btnPauseGfx) this.btnPauseGfx.addEventListener('click', toggleGfx);
+
     this.quickMuteBtn.addEventListener('click', () => {
       this.handleToggleMute();
     });
@@ -175,11 +222,32 @@ export class UIManager {
     });
   }
 
-  handleToggleMute() {
-    Audio.initAudio();
-    const muted = Audio.toggleMute();
+  syncGraphicsLabels() {
+    if (!this.scene) return;
+    const isHigh = this.scene.qualityMode === 'high';
+    if (this.quickGfxBtn) {
+      this.quickGfxBtn.textContent = isHigh ? 'HD' : 'PERF';
+      this.quickGfxBtn.title = `Graphics Quality: ${isHigh ? 'HIGH' : 'PERFORMANCE'}`;
+      this.quickGfxBtn.classList.toggle('perf-mode', !isHigh);
+    }
+    if (this.btnTitleGfx) {
+      this.btnTitleGfx.textContent = `GRAPHICS: ${isHigh ? 'HIGH' : 'PERF'}`;
+    }
+    if (this.btnPauseGfx) {
+      this.btnPauseGfx.textContent = `GRAPHICS: ${isHigh ? 'HIGH' : 'PERF'}`;
+    }
+  }
+
+  syncSoundLabels() {
+    const muted = Audio.getMuteState();
     this.quickMuteBtn.textContent = muted ? '🔇' : '🔊';
     this.btnToggleSound.textContent = muted ? 'SOUND: MUTED [M]' : 'SOUND: ON [M]';
+  }
+
+  handleToggleMute() {
+    Audio.initAudio();
+    Audio.toggleMute();
+    this.syncSoundLabels();
   }
 
   togglePause() {
@@ -200,6 +268,142 @@ export class UIManager {
     this.modalPause.classList.remove('active');
   }
 
+  updateLiveHud(engine) {
+    const shiftStr = String(engine.shiftNumber);
+    if (this._hudCache.shift !== shiftStr) {
+      this._hudCache.shift = shiftStr;
+      this.hudShiftNum.textContent = shiftStr;
+    }
+
+    if (this._hudCache.clock !== engine.clockTimeStr) {
+      this._hudCache.clock = engine.clockTimeStr;
+      this.hudClock.textContent = engine.clockTimeStr;
+    }
+
+    const cashStr = `$${engine.cash.toFixed(2)}`;
+    if (this._hudCache.cash !== cashStr) {
+      this._hudCache.cash = cashStr;
+      this.hudCash.textContent = cashStr;
+    }
+
+    const liveOee = engine.getLiveOEE();
+    const oeePct = Math.round(liveOee.overall * 100);
+    const oeeStr = `${oeePct}%`;
+    if (this._hudCache.oee !== oeeStr) {
+      this._hudCache.oee = oeeStr;
+      this.hudOee.textContent = oeeStr;
+      this.hudOee.className = `hud-val tabular ${oeePct >= 80 ? 'text-green' : oeePct >= 65 ? 'text-yellow' : 'text-red'}`;
+    }
+
+    // Corrugator Backlog Slots
+    const allStacks = [...engine.corrugator.upperQueue, ...engine.corrugator.lowerQueue];
+    const maxCap = engine.corrugator.maxCapacity;
+    let slotsKey = `${maxCap}:`;
+    for (let i = 0; i < maxCap; i++) {
+      const s = allStacks[i];
+      slotsKey += s ? (s.isWarped ? '!' : s.grade.code) : '_';
+    }
+    if (this._hudCache.slots !== slotsKey) {
+      this._hudCache.slots = slotsKey;
+      let html = '';
+      for (let i = 0; i < maxCap; i++) {
+        const s = allStacks[i];
+        if (!s) {
+          html += `<div class="backlog-slot"></div>`;
+        } else if (s.isWarped) {
+          html += `<div class="backlog-slot grade-warped">!</div>`;
+        } else {
+          html += `<div class="backlog-slot grade-${s.grade.code}">${s.grade.code}</div>`;
+        }
+      }
+      this.hudBacklogSlots.innerHTML = html;
+    }
+
+    // Live Plant WIP Stock Counter per unlocked grade
+    if (this.hudWipStock) {
+      const wipCounts = engine.getWipStockByGrade();
+      const unlocked = engine.getUnlockedGrades();
+      let wipKey = `${engine.shiftNumber}:`;
+      unlocked.forEach((g) => { wipKey += `${g.code}${wipCounts[g.code] || 0}`; });
+      if (this._hudCache.wipKey !== wipKey) {
+        this._hudCache.wipKey = wipKey;
+        this.hudWipStock.innerHTML = unlocked.map((g) => {
+          const cnt = wipCounts[g.code] || 0;
+          const emptyCls = cnt === 0 ? ' is-empty' : '';
+          return `<span class="wip-stock-pill${emptyCls}"><span class="grade-pill grade-${g.code}">${g.code}</span> ${cnt}</span>`;
+        }).join('');
+      }
+    }
+
+    // Active Hot Rush OR Event Banner
+    const rush = engine.hotRush;
+    const ev = engine.activeEvent;
+    if (rush) {
+      document.body.classList.add('has-active-event');
+      this.eventBanner.classList.remove('hidden');
+      this.eventBanner.classList.add('is-rush');
+      const sec = Math.max(0, Math.ceil(rush.timer));
+      const titleStr = rush.phase === 'PRE_ALERT'
+        ? `⚡ HOT RUSH IN ${sec}s`
+        : `★ HOT RUSH LIVE: L${rush.lineId} (${sec}s)`;
+      const descStr = rush.phase === 'PRE_ALERT'
+        ? `LINE ${rush.lineId} needs ${rush.stacksTotal}× [${rush.grade.code}] — Prep WIP! (+$${rush.bonus})`
+        : `Convert ${rush.stacksTotal}× [${rush.grade.code}] at 2× speed! (+$${rush.bonus})`;
+      if (this._hudCache.evTitle !== titleStr) {
+        this._hudCache.evTitle = titleStr;
+        this.eventBannerTitle.textContent = titleStr;
+      }
+      if (this._hudCache.evDesc !== descStr) {
+        this._hudCache.evDesc = descStr;
+        this.eventBannerDesc.textContent = descStr;
+      }
+    } else if (ev) {
+      document.body.classList.add('has-active-event');
+      this.eventBanner.classList.remove('hidden', 'is-rush');
+      const titleStr = `⚡ ${ev.name}`;
+      const descStr = `${ev.desc} (${Math.ceil(ev.timer)}s)`;
+      if (this._hudCache.evTitle !== titleStr) {
+        this._hudCache.evTitle = titleStr;
+        this.eventBannerTitle.textContent = titleStr;
+      }
+      if (this._hudCache.evDesc !== descStr) {
+        this._hudCache.evDesc = descStr;
+        this.eventBannerDesc.textContent = descStr;
+      }
+    } else {
+      if (this._hudCache.evTitle !== '') {
+        this._hudCache.evTitle = '';
+        document.body.classList.remove('has-active-event');
+        this.eventBanner.classList.add('hidden');
+        this.eventBanner.classList.remove('is-rush');
+      }
+    }
+
+    // Contextual Bottom Bay Prompt
+    const bayId = engine.cart.activeBay;
+    let prompt = '';
+    if (bayId === 0) {
+      prompt = engine.corrugator.isDualKnife
+        ? '[W] Grab Upper  [S] Grab Lower  [SPACE] Smart Grab'
+        : '[W / SPACE] Grab Corrugator Stacker Queue';
+    } else if (bayId >= 1 && bayId <= 6) {
+      const flexo = engine.flexos[bayId - 1];
+      if (flexo && flexo.isUnlocked && flexo.state === 'JAMMED') {
+        const rem = Math.max(0, CONFIG.CART.JAM_FIX_HOLD_TIME - engine.cart.jamFixTimer).toFixed(1);
+        prompt = `⚠️ LINE ${flexo.id} JAMMED! HOLD [E] TO CLEAR JAM (${rem}s)`;
+      } else {
+        prompt = `[W] Feed Line ${bayId}  [S] Store WIP  [SPACE] Pull WIP`;
+      }
+    } else if (bayId === 7) {
+      prompt = '[W / S / SPACE] Dump Stack to Scrap Baler (+$15 if Warped)';
+    }
+
+    if (this._hudCache.prompt !== prompt) {
+      this._hudCache.prompt = prompt;
+      this.bayPrompt.textContent = prompt;
+    }
+  }
+
   updateSaveStatus() {
     const data = this.engine.saveData;
     if (data && (data.shiftNumber > 1 || data.cash > 0 || Object.values(data.upgrades || {}).some(v => v > 0))) {
@@ -216,16 +420,19 @@ export class UIManager {
     this.hideAllModals();
     this.modalSummary.classList.add('active');
 
-    // Header reflects the shift just completed
     this.summaryShiftTitle.textContent = `SHIFT ${this.engine.shiftNumber} COMPLETED — 14:00 WHISTLE`;
 
     this.statBoxesShipped.textContent = Math.round(stats.boxesShipped).toLocaleString();
     this.statGrossRev.textContent = `+$${stats.grossRevenue.toFixed(2)}`;
     this.statJobBonuses.textContent = `+$${stats.jobBonuses.toFixed(2)}`;
+    if (this.statRushCompleted) {
+      this.statRushCompleted.textContent = String(stats.rushOrdersCompleted || 0);
+    }
     this.statRushBonuses.textContent = `+$${stats.rushBonuses.toFixed(2)}`;
     this.statBalerBonuses.textContent = `+$${stats.balerBonuses.toFixed(2)}`;
 
-    this.statDowntimePen.textContent = `-$${stats.downtimePenalty.toFixed(2)}`;
+    const totalDownPen = (stats.downtimePenalty || 0) + (stats.rushMissedPenalty || 0);
+    this.statDowntimePen.textContent = `-$${totalDownPen.toFixed(2)}`;
     this.statBacklogPen.textContent = `-$${stats.backlogPenalty.toFixed(2)}`;
 
     this.statNetEarnings.textContent = `$${stats.netEarnings.toFixed(2)}`;
@@ -256,18 +463,17 @@ export class UIManager {
     this.statOeeQual.textContent = `${qualPct}%`;
     this.barOeeQual.style.width = `${qualPct}%`;
 
-    // Explicitly reset banner styles so missed shift never leaves it stuck orange
     if (oee.bonusAwarded > 0) {
       this.oeeBonusBanner.style.display = 'block';
-      this.oeeBonusBanner.style.background = '#2b3d2b';
-      this.oeeBonusBanner.style.borderColor = '#4caf50';
-      this.oeeBonusBanner.style.color = '#d5ffd8';
+      this.oeeBonusBanner.style.background = 'rgba(21, 128, 61, 0.25)';
+      this.oeeBonusBanner.style.borderColor = '#4ade80';
+      this.oeeBonusBanner.style.color = '#dcfce7';
       this.oeeBonusBanner.innerHTML = `🏆 OEE TARGET REACHED (≥80%): <strong>+$${oee.bonusAwarded} CASH BONUS AWARDED!</strong>`;
     } else {
       this.oeeBonusBanner.style.display = 'block';
-      this.oeeBonusBanner.style.background = '#332619';
-      this.oeeBonusBanner.style.borderColor = '#ff9800';
-      this.oeeBonusBanner.style.color = '#ffe0b2';
+      this.oeeBonusBanner.style.background = 'rgba(180, 83, 9, 0.25)';
+      this.oeeBonusBanner.style.borderColor = '#f59e0b';
+      this.oeeBonusBanner.style.color = '#fef3c7';
       this.oeeBonusBanner.innerHTML = `⚠️ OEE TARGET MISSED (&lt;80%): <em>Reach 80% OEE for +$${CONFIG.OEE.BENCHMARK_BONUS} bonus.</em>`;
     }
 
@@ -304,7 +510,7 @@ export class UIManager {
         </div>
         <div class="shop-item-action">
           <span class="shop-item-cost">${isMaxed ? 'MAXED' : `$${nextCost}`}</span>
-          <button class="retro-btn primary-btn shop-buy-btn" ${(!canAfford || isMaxed) ? 'disabled' : ''}>
+          <button class="scada-btn primary-btn shop-buy-btn" ${(!canAfford || isMaxed) ? 'disabled' : ''}>
             ${isMaxed ? 'OWNED' : 'BUY'}
           </button>
         </div>

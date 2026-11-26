@@ -1,9 +1,9 @@
-// engine.js - Demand-aware simulation engine, physics, PTC mechanics, and continuous OEE
+// engine.js - 3D World Simulation, LIFO WIP Inventory, Par-Stock Corrugator, Hot Rush Orders & OEE
 
 import { CONFIG } from './config.js';
 import * as Audio from './audio.js';
 
-const STORAGE_KEY = 'tcart_operator_v1';
+const STORAGE_KEY = 'tcart_operator_3d_v1';
 
 export class SimulationEngine {
   constructor() {
@@ -19,7 +19,7 @@ export class SimulationEngine {
 
     this.isShiftRunning = false;
     this.isPaused = false;
-    this.shiftTimer = 0; // 0..180s
+    this.shiftTimer = 0;
     this.clockTimeStr = '06:00';
 
     // T-Cart physics & cargo
@@ -31,12 +31,12 @@ export class SimulationEngine {
       isNearBay: true,
       dockedBay: 0,
       twinBed: false,
-      activeBed: 0, // 0 = Bed A, 1 = Bed B
-      stacks: [], // [stack0, stack1]
+      activeBed: 0,
+      stacks: [],
       transferAnim: null,
       jamFixTimer: 0,
       wrenchAudioTimer: 0,
-      targetX: null // Tap-a-Bay target destination
+      targetX: null
     };
 
     // Corrugator Stacker (Bay 0)
@@ -45,53 +45,66 @@ export class SimulationEngine {
       cycleDuration: CONFIG.CORRUGATOR.BASE_CYCLE_TIME,
       upperQueue: [],
       lowerQueue: [],
-      upcomingLineup: [], // 3-stack dry-end lineup preview
+      upcomingLineup: [],
       maxCapacity: CONFIG.CORRUGATOR.MAX_QUEUE_CAPACITY,
       isDualKnife: false,
-      creepTimer: 0, // 5s amber creep speed buffer before penalties
+      creepTimer: 0,
+      backlogPopupTimer: 0,
       isCreepSpeed: false,
       isDryEndStop: false,
       pausedTimer: 0,
       totalProduced: 0
     };
 
-    // Flexo lines 1-6 (Bays 1-6)
     this.flexos = [];
     this.initFlexos();
 
-    // WIP Storage Lanes (Bays 1-6)
     this.wipLanes = [];
     this.initWipLanes();
 
-    // Scrap Baler (Bay 7)
     this.baler = {
       ramAnim: 0,
       isCrushing: false
     };
 
-    // Auto-Feeder AGV
+    // Smart Cross-Bay Auto-Feeder AGV
     this.autoFeeder = {
-      active: false,
-      bayIndex: 1,
+      unlocked: false,
+      maxBay: 0,
+      transferSpeed: CONFIG.AUTO_FEEDER.BASE_TRANSFER_TIME,
+      sourceBay: 1,
       targetBay: 1,
       progress: 0,
       status: 'idle',
       stack: null
     };
 
+    this.hotRush = null;
+    this.rushSchedule = [];
     this.activeEvent = null;
     this.eventSchedule = [];
 
-    // Financial & OEE Tracking
-    this.shiftStats = {
+    this.shiftStats = this.createEmptyShiftStats();
+
+    this.popups = [];
+    this.particles = [];
+
+    this.applyUpgrades();
+    this.refillLineup();
+  }
+
+  createEmptyShiftStats() {
+    return {
       boxesShipped: 0,
       totalBoxesProduced: 0,
       grossRevenue: 0,
       jobBonuses: 0,
+      rushOrdersCompleted: 0,
       rushBonuses: 0,
       balerBonuses: 0,
       downtimePenalty: 0,
       backlogPenalty: 0,
+      rushMissedPenalty: 0,
       netEarnings: 0,
 
       totalLineActiveTime: 0,
@@ -105,17 +118,11 @@ export class SimulationEngine {
         performance: 1.0,
         quality: 1.0,
         overall: 1.0,
-        grade: 'A',
-        gradeColor: '#4caf50',
+        grade: 'S',
+        gradeColor: '#facc15',
         bonusAwarded: 0
       }
     };
-
-    this.popups = [];
-    this.particles = [];
-
-    this.applyUpgrades();
-    this.refillLineup();
   }
 
   getDefaultSaveData() {
@@ -174,66 +181,57 @@ export class SimulationEngine {
   }
 
   applyUpgrades() {
-    // 1. Cart Speed & Accel
     const speedLvl = this.upgrades.cart_speed || 0;
     this.cart.maxSpeed = CONFIG.CART.BASE_SPEED * (1 + speedLvl * 0.25);
     this.cart.accel = CONFIG.CART.BASE_ACCEL * (1 + speedLvl * 0.25);
 
-    // 2. Transfer Deck Slide Speed
     const deckLvl = this.upgrades.roller_deck || 0;
     this.cart.transferTime = Math.max(0.12, CONFIG.CART.BASE_TRANSFER_TIME * (1 - deckLvl * 0.18));
 
-    // 3. Twin-Bed T-Cart
     this.cart.twinBed = (this.upgrades.twin_bed || 0) > 0;
 
-    // 4. Flexo Line Unlocks (0 = 2 unlocked, 1 = 3, 2 = 4, 3 = 5, 4 = 6)
+    // Flexo Line Unlocks (0 = 2 unlocked, 1..4 = Lines 3..6)
     const flexoLvl = this.upgrades.unlock_flexo || 0;
     const unlockedFlexos = Math.min(6, 2 + flexoLvl);
     this.flexos.forEach((f, idx) => {
       f.isUnlocked = idx < unlockedFlexos;
     });
 
-    // 5. WIP Roller Lanes (Lanes 1 & 2 start unlocked on Shift 1! Lvl 1 = 3, Lvl 2 = 4, Lvl 3 = 5, Lvl 4 = 6)
+    // WIP Roller Lanes (Lanes 1-3 start unlocked on Shift 1! Upgrades unlock 4-6)
     const wipLanesLvl = this.upgrades.wip_lanes || 0;
     const unlockedLanes = Math.min(6, CONFIG.WIP.BASE_UNLOCKED_LANES + wipLanesLvl);
     this.wipLanes.forEach((l, idx) => {
       l.isUnlocked = idx < unlockedLanes;
     });
 
-    // 6. WIP Lane Capacity (0 = 1 stack, 1 = 2 stacks, 2 = 3 stacks)
+    // Deepen WIP Storage: 4 -> 6 -> 8 stacks deep
     const wipCapLvl = this.upgrades.wip_capacity || 0;
-    const laneCap = Math.min(3, CONFIG.WIP.BASE_CAPACITY + wipCapLvl);
+    const laneCap = CONFIG.WIP.CAPACITIES_BY_LEVEL[Math.min(2, wipCapLvl)] || CONFIG.WIP.BASE_CAPACITY;
     this.wipLanes.forEach(l => {
       l.capacity = laneCap;
     });
 
-    // 7. Hopper Capacity (+25% per level)
     const hopperLvl = this.upgrades.hopper_capacity || 0;
     const hopperCap = CONFIG.FLEXO.BASE_HOPPER_CAPACITY + hopperLvl * CONFIG.FLEXO.HOPPER_CAP_PER_LEVEL;
     this.flexos.forEach(f => {
       f.maxHopper = hopperCap;
     });
 
-    // 8. RF Scanner
     this.hasRfScanner = (this.upgrades.rf_scanner || 0) > 0;
 
-    // 9. WIP Auto-Feeder AGV
     const autoFeederLvl = this.upgrades.auto_feeder || 0;
     this.autoFeeder.unlocked = autoFeederLvl > 0;
     this.autoFeeder.maxBay = autoFeederLvl === 1 ? 2 : autoFeederLvl === 2 ? 4 : autoFeederLvl === 3 ? 6 : 0;
-    this.autoFeeder.transferSpeed = CONFIG.AUTO_FEEDER.BASE_TRANSFER_TIME / Math.pow(CONFIG.AUTO_FEEDER.SPEED_MULTIPLIER_PER_LEVEL, autoFeederLvl - 1 || 0);
+    this.autoFeeder.transferSpeed = CONFIG.AUTO_FEEDER.BASE_TRANSFER_TIME / Math.pow(CONFIG.AUTO_FEEDER.SPEED_MULTIPLIER_PER_LEVEL, Math.max(0, autoFeederLvl - 1));
 
-    // 10. Quick-Lock Plates (-20% changeover time per level)
     const platesLvl = this.upgrades.quick_plates || 0;
     this.changeoverDuration = Math.max(2.5, CONFIG.FLEXO.CHANGEOVER_TIME_BASE * (1 - platesLvl * 0.20));
 
-    // Dynamic Corrugator Pacing:
-    // Scale corrugator output to 120-130% of active flexo demand
+    // Dynamic Corrugator Pacing
     const shiftScale = Math.pow(CONFIG.CORRUGATOR.CYCLE_SCALE_PER_SHIFT, this.shiftNumber - 1);
     const lineScale = 1 + (unlockedFlexos - 2) * 0.45;
     this.corrugator.cycleDuration = Math.max(CONFIG.CORRUGATOR.MIN_CYCLE_TIME, (CONFIG.CORRUGATOR.BASE_CYCLE_TIME * shiftScale) / lineScale);
 
-    // Dual-Knife automatically unlocks at Shift 4 OR when 4+ Flexos unlocked
     this.corrugator.isDualKnife = this.shiftNumber >= CONFIG.CORRUGATOR.DUAL_KNIFE_UNLOCK_SHIFT || unlockedFlexos >= 4;
     this.corrugator.maxCapacity = this.corrugator.isDualKnife
       ? CONFIG.CORRUGATOR.MAX_QUEUE_CAPACITY_DUAL
@@ -258,20 +256,23 @@ export class SimulationEngine {
         state: 'RUNNING',
         requiredGrade: initialGrade,
         nextGrade: nextGrade,
-        hopperSheets: initialGrade.stackSheets * 2, // start with 2 stacks
+        hopperSheets: initialGrade.stackSheets * 2,
         maxHopper: CONFIG.FLEXO.BASE_HOPPER_CAPACITY,
         orderTotalStacks: orderStacks,
         boxesFedInJob: 0,
         boxesShippedInPallet: 0,
-        palletSlideAnim: 0, // 0..1 for shipping pallet slide out
+        palletSlideAnim: 0,
         changeoverTimer: 0,
         graceTimer: 0,
         isRush: false,
         rushTimer: 0,
+        rushTotalTime: CONFIG.RUSH.ACTIVE_DURATION,
+        rushBonus: 0,
         jammed: false,
         smokeTimer: 0,
         activeTime: 0,
-        starvedTime: 0
+        starvedTime: 0,
+        starvedPopupTimer: 0
       });
     }
   }
@@ -284,72 +285,115 @@ export class SimulationEngine {
         id: i + 1,
         bayId: bay.id,
         center: bay.center,
-        isUnlocked: i < CONFIG.WIP.BASE_UNLOCKED_LANES, // Bays 1 & 2 start unlocked!
+        isUnlocked: i < CONFIG.WIP.BASE_UNLOCKED_LANES,
         capacity: CONFIG.WIP.BASE_CAPACITY,
         stacks: []
       });
     }
   }
 
-  getRandomUnlockedGrade() {
+  getUnlockedGrades() {
     const grades = CONFIG.BOARD_GRADES;
-    const candidates = Object.keys(grades)
+    return Object.keys(grades)
       .map(k => grades[k])
       .filter(g => g.minShift <= this.shiftNumber);
-    return candidates[Math.floor(Math.random() * candidates.length)] || grades.K;
+  }
+
+  getRandomUnlockedGrade() {
+    const candidates = this.getUnlockedGrades();
+    return candidates[Math.floor(Math.random() * candidates.length)] || CONFIG.BOARD_GRADES.K;
   }
 
   getRandomNextGrade(currentGrade) {
-    const allUnlocked = Object.keys(CONFIG.BOARD_GRADES)
-      .map(k => CONFIG.BOARD_GRADES[k])
-      .filter(g => g.minShift <= this.shiftNumber);
+    const allUnlocked = this.getUnlockedGrades();
     if (allUnlocked.length <= 1) return allUnlocked[0] || CONFIG.BOARD_GRADES.K;
-
     const others = allUnlocked.filter(g => g.code !== currentGrade.code);
     return others[Math.floor(Math.random() * others.length)] || allUnlocked[0];
   }
 
-  // Refill the 3-stack dry-end lineup preview
+  // Aggregate total good stacks stored across all unlocked WIP lanes per grade
+  getWipStockByGrade() {
+    const counts = { K: 0, D: 0, W: 0, X: 0 };
+    this.wipLanes.forEach(lane => {
+      if (!lane.isUnlocked) return;
+      lane.stacks.forEach(s => {
+        if (!s.isWarped && s.grade) {
+          counts[s.grade.code] = (counts[s.grade.code] || 0) + 1;
+        }
+      });
+    });
+    return counts;
+  }
+
+  // Manual Grade Request at Corrugator Bay 0 (buttons [+K][+D][+W][+X] or keys 1/2/3/4)
+  requestCorrugatorGrade(gradeCode) {
+    if (!this.isShiftRunning || this.isPaused) return false;
+    const grade = CONFIG.BOARD_GRADES[gradeCode];
+    if (!grade || grade.minShift > this.shiftNumber) return false;
+
+    const currentManualCount = this.corrugator.upcomingLineup.filter(s => s.isManualReq).length;
+    if (currentManualCount >= CONFIG.CORRUGATOR.MAX_MANUAL_REQUESTS) {
+      this.addPopup('MAX 3 REQUESTS QUEUED', CONFIG.BAYS[0].center, 3.0, CONFIG.WORLD.STACKER_Z, '#fb923c', 0.9);
+      Audio.playWrongGrade();
+      return false;
+    }
+
+    const reqStack = {
+      grade,
+      isWarped: false,
+      isManualReq: true,
+      sheets: grade.stackSheets,
+      createdAt: this.shiftTimer
+    };
+
+    // Replace the first non-manual item in the 3-stack lineup so the requested grade shows immediately
+    const replaceIdx = this.corrugator.upcomingLineup.findIndex(s => !s.isManualReq);
+    if (replaceIdx !== -1) {
+      this.corrugator.upcomingLineup[replaceIdx] = reqStack;
+    } else if (this.corrugator.upcomingLineup.length < 3) {
+      this.corrugator.upcomingLineup.push(reqStack);
+    }
+
+    Audio.playRequestClick();
+    this.addPopup(`REQ +${grade.code}`, CONFIG.BAYS[0].center, 2.8, CONFIG.WORLD.STACKER_Z, '#38bdf8', 0.8);
+    return true;
+  }
+
   refillLineup() {
     while (this.corrugator.upcomingLineup.length < 3) {
       this.corrugator.upcomingLineup.push(this.decideNextCorrugatorStack());
     }
   }
 
-  // Demand-Aware Corrugator Director
+  // Par-Stock Corrugator Director
   decideNextCorrugatorStack() {
-    // 1. Warped Board check
     const warpedChance = (this.activeEvent && this.activeEvent.type === 'WARPED_RUN')
       ? CONFIG.CORRUGATOR.WARPED_CHANCE_EVENT
       : CONFIG.CORRUGATOR.WARPED_CHANCE_BASE;
 
     if (Math.random() < warpedChance) {
       const g = this.getRandomUnlockedGrade();
-      return { grade: g, isWarped: true, sheets: g.stackSheets, createdAt: this.shiftTimer };
+      return { grade: g, isWarped: true, isManualReq: false, sheets: g.stackSheets, createdAt: this.shiftTimer };
     }
 
-    // 2. Calculate net unmet demand per grade across all unlocked Flexos
-    // Unmet demand = remaining order sheets - (sheets already in queue + cart + WIP + in-flight)
     const floorCounts = { K: 0, D: 0, W: 0, X: 0 };
+    const stackCounts = { K: 0, D: 0, W: 0, X: 0 };
 
-    // In stacker queues
-    this.corrugator.upperQueue.forEach(s => { if (!s.isWarped) floorCounts[s.grade.code] = (floorCounts[s.grade.code] || 0) + s.sheets; });
-    this.corrugator.lowerQueue.forEach(s => { if (!s.isWarped) floorCounts[s.grade.code] = (floorCounts[s.grade.code] || 0) + s.sheets; });
-    // In lineup preview
-    this.corrugator.upcomingLineup.forEach(s => { if (!s.isWarped) floorCounts[s.grade.code] = (floorCounts[s.grade.code] || 0) + s.sheets; });
-    // On cart
-    this.cart.stacks.forEach(s => { if (!s.isWarped) floorCounts[s.grade.code] = (floorCounts[s.grade.code] || 0) + s.sheets; });
-    // In WIP lanes
-    this.wipLanes.forEach(lane => {
-      lane.stacks.forEach(s => { if (!s.isWarped) floorCounts[s.grade.code] = (floorCounts[s.grade.code] || 0) + s.sheets; });
-    });
-    // In transfer anim
-    if (this.cart.transferAnim && this.cart.transferAnim.stack && !this.cart.transferAnim.stack.isWarped) {
-      const code = this.cart.transferAnim.stack.grade.code;
-      floorCounts[code] = (floorCounts[code] || 0) + this.cart.transferAnim.stack.sheets;
-    }
+    const countStack = (s) => {
+      if (!s || s.isWarped || !s.grade) return;
+      floorCounts[s.grade.code] = (floorCounts[s.grade.code] || 0) + s.sheets;
+      stackCounts[s.grade.code] = (stackCounts[s.grade.code] || 0) + 1;
+    };
 
-    // Calculate active order needs and hopper fill ratios
+    this.corrugator.upperQueue.forEach(countStack);
+    this.corrugator.lowerQueue.forEach(countStack);
+    this.corrugator.upcomingLineup.forEach(countStack);
+    this.cart.stacks.forEach(countStack);
+    this.wipLanes.forEach(l => { if (l.isUnlocked) l.stacks.forEach(countStack); });
+    if (this.cart.transferAnim && this.cart.transferAnim.stack) countStack(this.cart.transferAnim.stack);
+    if (this.autoFeeder.stack) countStack(this.autoFeeder.stack);
+
+    // Priority 1: Active Flexo net unmet order demand (lowest hopper first)
     const activeDemands = [];
     this.flexos.forEach(f => {
       if (!f.isUnlocked) return;
@@ -358,35 +402,57 @@ export class SimulationEngine {
       const floorStock = floorCounts[f.requiredGrade.code] || 0;
       const netUnmet = remainingNeeded - floorStock;
       const fillRatio = f.hopperSheets / (f.maxHopper * f.requiredGrade.stackSheets);
-
-      activeDemands.push({
-        flexo: f,
-        grade: f.requiredGrade,
-        netUnmet: netUnmet,
-        fillRatio: fillRatio
-      });
+      activeDemands.push({ flexo: f, grade: f.requiredGrade, netUnmet, fillRatio });
     });
 
-    // Priority 1: Any active Flexo with net unmet demand > 0
     const unmet = activeDemands.filter(d => d.netUnmet > 0);
     if (unmet.length > 0) {
-      unmet.sort((a, b) => a.fillRatio - b.fillRatio); // lowest hopper first
+      unmet.sort((a, b) => a.fillRatio - b.fillRatio);
       const chosen = unmet[0].grade;
-      return { grade: chosen, isWarped: false, sheets: chosen.stackSheets, createdAt: this.shiftTimer };
+      return { grade: chosen, isWarped: false, isManualReq: false, sheets: chosen.stackSheets, createdAt: this.shiftTimer };
     }
 
-    // Priority 2: All active orders covered -> Produce for upcoming NEXT order (WIP staging)
+    // Priority 2: Incoming or Active Hot Rush Prep
+    if (this.hotRush && this.hotRush.grade) {
+      const rCode = this.hotRush.grade.code;
+      const targetFlexo = this.flexos[this.hotRush.flexoIndex];
+      const hopperHave = (targetFlexo && targetFlexo.isRush && targetFlexo.requiredGrade.code === rCode) ? targetFlexo.hopperSheets : 0;
+      const totalAvail = (floorCounts[rCode] || 0) + hopperHave;
+      const rushNeed = this.hotRush.stacksTotal * this.hotRush.grade.stackSheets;
+      if (totalAvail < rushNeed) {
+        const chosen = this.hotRush.grade;
+        return { grade: chosen, isWarped: false, isManualReq: false, sheets: chosen.stackSheets, createdAt: this.shiftTimer };
+      }
+    }
+
+    // Priority 3: WIP Par-Stock Building (target 3 stacks per unlocked grade, lowest first)
+    const wipCounts = this.getWipStockByGrade();
+    const unlockedGrades = this.getUnlockedGrades();
+    const belowPar = unlockedGrades
+      .map(g => ({
+        grade: g,
+        totalQueued: (wipCounts[g.code] || 0) + (stackCounts[g.code] || 0)
+      }))
+      .filter(entry => entry.totalQueued < CONFIG.CORRUGATOR.PAR_STOCK_TARGET)
+      .sort((a, b) => a.totalQueued - b.totalQueued);
+
+    if (belowPar.length > 0) {
+      const chosen = belowPar[0].grade;
+      return { grade: chosen, isWarped: false, isManualReq: false, sheets: chosen.stackSheets, createdAt: this.shiftTimer };
+    }
+
+    // Fallback: Upcoming NEXT orders
     const nextCandidates = this.flexos
       .filter(f => f.isUnlocked && f.nextGrade)
       .map(f => f.nextGrade);
 
     if (nextCandidates.length > 0) {
       const chosen = nextCandidates[Math.floor(Math.random() * nextCandidates.length)];
-      return { grade: chosen, isWarped: false, sheets: chosen.stackSheets, createdAt: this.shiftTimer };
+      return { grade: chosen, isWarped: false, isManualReq: false, sheets: chosen.stackSheets, createdAt: this.shiftTimer };
     }
 
     const fallback = this.getRandomUnlockedGrade();
-    return { grade: fallback, isWarped: false, sheets: fallback.stackSheets, createdAt: this.shiftTimer };
+    return { grade: fallback, isWarped: false, isManualReq: false, sheets: fallback.stackSheets, createdAt: this.shiftTimer };
   }
 
   startShift(shiftNum = this.shiftNumber) {
@@ -397,7 +463,6 @@ export class SimulationEngine {
     this.shiftTimer = 0;
     this.clockTimeStr = '06:00';
 
-    // Clear cart & animations
     this.cart.transferAnim = null;
     this.cart.jamFixTimer = 0;
     this.cart.wrenchAudioTimer = 0;
@@ -405,18 +470,33 @@ export class SimulationEngine {
     this.cart.ax = 0;
     this.cart.targetX = null;
     this.cart.x = CONFIG.BAYS[0].center;
+    this.cart.activeBay = 0;
+    this.cart.dockedBay = 0;
+    this.cart.isNearBay = true;
+    this.cart.stacks = [];
 
-    // Reset corrugator queues & creep timer
     this.corrugator.upperQueue = [];
     this.corrugator.lowerQueue = [];
     this.corrugator.upcomingLineup = [];
     this.corrugator.cycleTimer = 0;
     this.corrugator.creepTimer = 0;
+    this.corrugator.backlogPopupTimer = 0;
     this.corrugator.isCreepSpeed = false;
     this.corrugator.isDryEndStop = false;
+    this.corrugator.pausedTimer = 0;
     this.refillLineup();
 
-    // Re-initialize active flexos with 2 stacks, fresh nextGrade, and clear jams
+    this.wipLanes.forEach(l => {
+      l.stacks = [];
+    });
+
+    this.autoFeeder.status = 'idle';
+    this.autoFeeder.stack = null;
+    this.autoFeeder.progress = 0;
+
+    this.hotRush = null;
+    this.activeEvent = null;
+
     this.flexos.forEach(f => {
       if (f.isUnlocked) {
         f.requiredGrade = this.getRandomUnlockedGrade();
@@ -430,73 +510,63 @@ export class SimulationEngine {
         f.jammed = false;
         f.isRush = false;
         f.rushTimer = 0;
+        f.rushTotalTime = CONFIG.RUSH.ACTIVE_DURATION;
+        f.rushBonus = 0;
         f.changeoverTimer = 0;
         f.graceTimer = 0;
         f.starvedTime = 0;
+        f.starvedPopupTimer = 0;
         f.activeTime = 0;
       }
     });
 
-    // Reset shift performance stats
-    this.shiftStats = {
-      boxesShipped: 0,
-      totalBoxesProduced: 0,
-      grossRevenue: 0,
-      jobBonuses: 0,
-      rushBonuses: 0,
-      balerBonuses: 0,
-      downtimePenalty: 0,
-      backlogPenalty: 0,
-      netEarnings: 0,
-      totalLineActiveTime: 0,
-      totalDowntime: 0,
-      goodStacksFed: 0,
-      scrapLosses: 0,
-      theoreticalMaxBoxes: 0,
-      oee: {
-        availability: 1.0,
-        performance: 1.0,
-        quality: 1.0,
-        overall: 1.0,
-        grade: 'A',
-        gradeColor: '#4caf50',
-        bonusAwarded: 0
-      }
-    };
-
+    this.shiftStats = this.createEmptyShiftStats();
+    this.popups = [];
+    this.particles = [];
     this.scheduleShiftEvents();
-    Audio.initAudio();
+
     Audio.playShiftHorn();
-    this.addPopup('SHIFT ' + this.shiftNumber + ' STARTED!', 320, 180, '#f0c419', 2.0);
+    this.addPopup(`SHIFT ${this.shiftNumber} STARTED!`, 0, 3.2, 0, '#facc15', 2.0);
   }
 
   scheduleShiftEvents() {
+    this.rushSchedule = [];
     this.eventSchedule = [];
-    this.activeEvent = null;
-    const numEvents = Math.floor(Math.random() * (CONFIG.EVENTS.MAX_EVENTS_PER_SHIFT - CONFIG.EVENTS.MIN_EVENTS_PER_SHIFT + 1)) + CONFIG.EVENTS.MIN_EVENTS_PER_SHIFT;
-    const eventTypes = ['FLEXO_JAM', 'RUSH_ORDER', 'WARPED_RUN', 'KNIFE_CHANGE', 'FATIGUE'];
-    const minSpacing = 28;
-    const firstTrigger = 20;
-    const lastTrigger = CONFIG.SHIFT_DURATION - 25;
 
-    let currentTime = firstTrigger;
+    // Guaranteed Hot Rush schedule: 1 on Shifts 1-2 (~08:30-11:30), 2 non-overlapping on Shift 3+
+    if (this.shiftNumber < 3) {
+      const preTrigger = 56 + Math.random() * 48; // 56s..104s (+60s total rush = finishes before 180s)
+      this.rushSchedule.push({ triggerTime: preTrigger, fired: false });
+    } else {
+      const rush1 = 36 + Math.random() * 14;
+      const rush2 = 104 + Math.random() * 14;
+      this.rushSchedule.push({ triggerTime: rush1, fired: false });
+      this.rushSchedule.push({ triggerTime: rush2, fired: false });
+    }
+
+    // Secondary operational events (never overlapping Hot Rush)
+    const numEvents = Math.floor(Math.random() * (CONFIG.EVENTS.MAX_EVENTS_PER_SHIFT - CONFIG.EVENTS.MIN_EVENTS_PER_SHIFT + 1)) + CONFIG.EVENTS.MIN_EVENTS_PER_SHIFT;
+    const eventTypes = ['FLEXO_JAM', 'WARPED_RUN', 'KNIFE_CHANGE', 'FATIGUE'];
+    let cur = 22;
     for (let i = 0; i < numEvents; i++) {
-      const windowEnd = firstTrigger + ((lastTrigger - firstTrigger) / numEvents) * (i + 1);
-      const triggerTime = currentTime + Math.random() * Math.max(5, (windowEnd - currentTime));
-      const type = eventTypes[Math.floor(Math.random() * eventTypes.length)];
-      this.eventSchedule.push({
-        triggerTime: Math.min(lastTrigger, triggerTime),
-        type: type,
-        fired: false
-      });
-      currentTime = triggerTime + minSpacing;
+      const candidateTime = cur + Math.random() * 12;
+      // Avoid launching too close to any scheduled rush pre-alert
+      const nearRush = this.rushSchedule.some(r => Math.abs(candidateTime - r.triggerTime) < 22 || (candidateTime > r.triggerTime && candidateTime < r.triggerTime + 62));
+      if (!nearRush && candidateTime < CONFIG.SHIFT_DURATION - 25) {
+        const type = eventTypes[Math.floor(Math.random() * eventTypes.length)];
+        this.eventSchedule.push({ triggerTime: candidateTime, type, fired: false });
+      }
+      cur += 35;
     }
   }
 
-  update(rawDt, inputState) {
-    if (!this.isShiftRunning || this.isPaused) return;
+  update(dt, inputState) {
+    this.updatePopupsAndParticles(dt);
 
-    const dt = Math.min(rawDt, 0.05);
+    if (!this.isShiftRunning || this.isPaused) {
+      Audio.updateRailHum(0);
+      return;
+    }
 
     this.updateClock(dt);
     this.updateCartPhysics(dt, inputState);
@@ -504,10 +574,10 @@ export class SimulationEngine {
     this.updateFlexos(dt);
     this.updateAutoFeeder(dt);
     this.updateBaler(dt);
+    this.updateHotRush(dt);
     this.updateRandomEvents(dt);
-    this.updatePopupsAndParticles(dt);
 
-    const speedRatio = Math.abs(this.cart.vx) / (this.cart.maxSpeed || 200);
+    const speedRatio = Math.abs(this.cart.vx) / (this.cart.maxSpeed || 14);
     Audio.updateRailHum(speedRatio);
 
     if (this.shiftTimer >= CONFIG.SHIFT_DURATION) {
@@ -527,6 +597,7 @@ export class SimulationEngine {
   updateCartPhysics(dt, input) {
     if (this.cart.transferAnim) {
       this.cart.vx = 0;
+      this.cart.ax = 0;
       this.updateTransferAnim(dt);
       return;
     }
@@ -544,32 +615,33 @@ export class SimulationEngine {
       speedMod = 0.85;
     }
 
+    const prevVx = this.cart.vx;
+
     if (moveDir !== 0) {
       this.cart.vx += moveDir * this.cart.accel * dt;
       const maxSpd = this.cart.maxSpeed * speedMod;
       this.cart.vx = Math.max(-maxSpd, Math.min(maxSpd, this.cart.vx));
     } else if (this.cart.targetX !== null) {
-      // Tap-a-Bay Auto-Drive: smoothly drive toward targetX
       const diff = this.cart.targetX - this.cart.x;
-      if (Math.abs(diff) <= 2) {
+      if (Math.abs(diff) <= 0.14) {
         this.cart.x = this.cart.targetX;
         this.cart.vx = 0;
         this.cart.targetX = null;
       } else {
         const autoDir = Math.sign(diff);
         const maxSpd = this.cart.maxSpeed * speedMod;
-        const decelDist = (this.cart.vx * this.cart.vx) / (2 * Math.max(100, CONFIG.CART.FRICTION));
-        if (Math.abs(diff) <= Math.max(12, decelDist) && Math.sign(this.cart.vx) === autoDir) {
+        const decelDist = (this.cart.vx * this.cart.vx) / (2 * Math.max(10, CONFIG.CART.FRICTION));
+        if (Math.abs(diff) <= Math.max(0.8, decelDist) && Math.sign(this.cart.vx) === autoDir) {
           const sign = Math.sign(this.cart.vx);
           this.cart.vx -= sign * CONFIG.CART.FRICTION * dt;
-          if (Math.sign(this.cart.vx) !== sign) this.cart.vx = autoDir * 15;
+          if (Math.sign(this.cart.vx) !== sign) this.cart.vx = autoDir * 1.5;
         } else {
           this.cart.vx += autoDir * this.cart.accel * dt;
           this.cart.vx = Math.max(-maxSpd, Math.min(maxSpd, this.cart.vx));
         }
       }
     } else {
-      if (Math.abs(this.cart.vx) > 5) {
+      if (Math.abs(this.cart.vx) > 0.35) {
         const sign = Math.sign(this.cart.vx);
         this.cart.vx -= sign * CONFIG.CART.FRICTION * dt;
         if (Math.sign(this.cart.vx) !== sign) {
@@ -579,27 +651,25 @@ export class SimulationEngine {
         this.cart.vx = 0;
       }
 
-      // Magnetic Bay Snapping
       const nearestBay = this.getNearestBay(this.cart.x);
       if (nearestBay) {
         const dist = nearestBay.center - this.cart.x;
-        if (Math.abs(dist) <= CONFIG.MAGNETIC_SNAP_DISTANCE && Math.abs(dist) > 0.4) {
-          const snapStep = Math.sign(dist) * Math.min(Math.abs(dist), 180 * dt);
+        if (Math.abs(dist) <= CONFIG.MAGNETIC_SNAP_DISTANCE && Math.abs(dist) > 0.03) {
+          const snapStep = Math.sign(dist) * Math.min(Math.abs(dist), CONFIG.CART.SNAP_SPEED * dt);
           this.cart.x += snapStep;
         }
       }
     }
 
+    this.cart.ax = (this.cart.vx - prevVx) / Math.max(dt, 0.001);
     this.cart.x += this.cart.vx * dt;
-    const minX = CONFIG.BAYS[0].center - 6;
-    const maxX = CONFIG.BAYS[7].center + 6;
-    this.cart.x = Math.max(minX, Math.min(maxX, this.cart.x));
+    this.cart.x = Math.max(CONFIG.WORLD.CART_MIN_X, Math.min(CONFIG.WORLD.CART_MAX_X, this.cart.x));
 
     const nearest = this.getNearestBay(this.cart.x);
     if (nearest) {
       this.cart.activeBay = nearest.id;
       this.cart.isNearBay = Math.abs(this.cart.x - nearest.center) <= CONFIG.MAGNETIC_SNAP_DISTANCE;
-      this.cart.dockedBay = Math.abs(this.cart.x - nearest.center) <= 4 ? nearest.id : -1;
+      this.cart.dockedBay = Math.abs(this.cart.x - nearest.center) <= CONFIG.DOCKED_TOLERANCE ? nearest.id : -1;
     }
 
     this.updateJamFixing(dt, input);
@@ -607,7 +677,7 @@ export class SimulationEngine {
 
   getNearestBay(x) {
     let nearest = CONFIG.BAYS[0];
-    let minDist = 99999;
+    let minDist = Infinity;
     for (let i = 0; i < CONFIG.BAYS.length; i++) {
       const b = CONFIG.BAYS[i];
       const dist = Math.abs(x - b.center);
@@ -627,7 +697,6 @@ export class SimulationEngine {
     return false;
   }
 
-  // Jam fix mechanic with throttled wrench audio (0.15s)
   updateJamFixing(dt, input) {
     if (this.cart.activeBay >= 1 && this.cart.activeBay <= 6) {
       const flexo = this.flexos[this.cart.activeBay - 1];
@@ -641,8 +710,16 @@ export class SimulationEngine {
             Audio.playWrenchTick();
           }
 
-          if (Math.random() < 0.3) {
-            this.addParticle(flexo.center + (Math.random() * 20 - 10), 120, '#ffca28', 1.5, 0.3);
+          if (Math.random() < 0.35) {
+            this.addParticle(
+              flexo.center + (Math.random() - 0.5) * 1.6,
+              1.4 + Math.random() * 0.5,
+              CONFIG.WORLD.FLEXO_Z + 1.1,
+              '#fde047',
+              0.11,
+              0.35,
+              'spark'
+            );
           }
 
           if (this.cart.jamFixTimer >= CONFIG.CART.JAM_FIX_HOLD_TIME) {
@@ -651,12 +728,11 @@ export class SimulationEngine {
             this.cart.jamFixTimer = 0;
             this.cart.wrenchAudioTimer = 0;
 
-            // Clear active event if it was a jam
             if (this.activeEvent && this.activeEvent.type === 'FLEXO_JAM') {
               this.activeEvent = null;
             }
 
-            this.addPopup('JAM CLEARED! 🔧', flexo.center, 120, '#66bb6a', 1.4);
+            this.addPopup('JAM CLEARED! 🔧', flexo.center, 3.2, CONFIG.WORLD.FLEXO_Z, '#4ade80', 1.4);
             Audio.playHydraulicHiss();
           }
           return;
@@ -681,7 +757,6 @@ export class SimulationEngine {
     }
   }
 
-  // Corrugator Stacker with 5-Second CREEP SPEED buffer
   updateCorrugator(dt) {
     if (this.corrugator.pausedTimer > 0) {
       this.corrugator.pausedTimer -= dt;
@@ -694,11 +769,9 @@ export class SimulationEngine {
     if (isFull) {
       this.corrugator.creepTimer += dt;
       if (this.corrugator.creepTimer <= CONFIG.CORRUGATOR.CREEP_SPEED_BUFFER) {
-        // AMBER CREEP SPEED: Zero penalty, visual warning
         this.corrugator.isCreepSpeed = true;
         this.corrugator.isDryEndStop = false;
       } else {
-        // RED DRY-END STOP: Penalties begin after 5.0s
         this.corrugator.isCreepSpeed = false;
         this.corrugator.isDryEndStop = true;
         const pen = CONFIG.CORRUGATOR.BACKLOG_PENALTY_PER_SEC * dt;
@@ -706,14 +779,16 @@ export class SimulationEngine {
         this.shiftStats.scrapLosses += 0.2 * dt;
         this.cash = Math.max(0, this.cash - pen);
 
-        if (Math.random() < 0.05) {
-          this.addPopup('-$' + pen.toFixed(0) + ' BACKLOG!', 56, 120, '#ef5350', 0.8);
+        this.corrugator.backlogPopupTimer = (this.corrugator.backlogPopupTimer || 0) + dt;
+        if (this.corrugator.backlogPopupTimer >= 2.0) {
+          this.corrugator.backlogPopupTimer = 0;
+          this.addPopup('BACKLOG! -$8/s', CONFIG.BAYS[0].center, 3.4, CONFIG.WORLD.STACKER_Z, '#f87171', 1.1);
         }
       }
-      return; // output halted while full
+      return;
     } else {
-      // Pulling even 1 stack immediately resets creep timer!
       this.corrugator.creepTimer = 0;
+      this.corrugator.backlogPopupTimer = 0;
       this.corrugator.isCreepSpeed = false;
       this.corrugator.isDryEndStop = false;
     }
@@ -728,9 +803,9 @@ export class SimulationEngine {
   produceCorrugatorStack() {
     this.refillLineup();
     const nextStack = this.corrugator.upcomingLineup.shift();
+    nextStack.isManualReq = false; // clear request highlight once cut onto stacker deck
     this.refillLineup();
 
-    // Route to Upper or Lower Stacker in Dual-Knife mode
     if (this.corrugator.isDualKnife && this.corrugator.upperQueue.length > this.corrugator.lowerQueue.length) {
       this.corrugator.lowerQueue.push(nextStack);
     } else {
@@ -741,7 +816,94 @@ export class SimulationEngine {
     Audio.playRollerTransfer();
   }
 
-  // Flexo Lifecycle & Continuous Production
+  // Hot Rush Orders (15s Pre-Alert -> 45s Turbo 2x Flexo Sprint)
+  triggerHotRushPreAlert() {
+    const unlocked = this.flexos.filter(f => f.isUnlocked);
+    if (unlocked.length === 0) return;
+
+    const target = unlocked[Math.floor(Math.random() * unlocked.length)];
+    const grade = this.getRandomUnlockedGrade();
+    const stacksTotal = this.shiftNumber >= 3 ? 4 : 3;
+    const bonus = grade.rushBonus + (this.shiftNumber - 1) * 40;
+
+    this.hotRush = {
+      phase: 'PRE_ALERT',
+      timer: CONFIG.RUSH.PRE_ALERT_DURATION,
+      flexoIndex: target.id - 1,
+      lineId: target.id,
+      grade,
+      stacksTotal,
+      bonus
+    };
+
+    Audio.playRushSiren();
+    this.addPopup(`⚡ RUSH IN 15s: L${target.id} (${stacksTotal}×${grade.code})`, target.center, 3.8, CONFIG.WORLD.FLEXO_Z, '#facc15', 2.4);
+  }
+
+  activateHotRush() {
+    if (!this.hotRush) return;
+    const f = this.flexos[this.hotRush.flexoIndex];
+    if (!f || !f.isUnlocked) {
+      this.hotRush = null;
+      return;
+    }
+
+    // Bank any partial progress on old order cleanly (zero scrap penalty)
+    if (f.boxesFedInJob > 0) {
+      const totalOld = Math.max(1, f.orderTotalStacks * f.requiredGrade.stackSheets);
+      const ratio = Math.min(1, f.boxesFedInJob / totalOld);
+      const prorated = Math.round(f.requiredGrade.completionBonus * ratio);
+      if (prorated > 0) {
+        this.cash += prorated;
+        this.shiftStats.jobBonuses += prorated;
+      }
+    }
+
+    // Clear jam cleanly if target happened to be jammed
+    if (f.state === 'JAMMED') {
+      f.jammed = false;
+      if (this.activeEvent && this.activeEvent.type === 'FLEXO_JAM') this.activeEvent = null;
+    }
+
+    f.isRush = true;
+    f.rushTimer = CONFIG.RUSH.ACTIVE_DURATION;
+    f.rushTotalTime = CONFIG.RUSH.ACTIVE_DURATION;
+    f.rushBonus = this.hotRush.bonus;
+    f.requiredGrade = this.hotRush.grade;
+    f.nextGrade = this.getRandomNextGrade(f.requiredGrade);
+    f.orderTotalStacks = this.hotRush.stacksTotal;
+    f.boxesFedInJob = 0;
+    f.hopperSheets = 0;
+    f.state = 'STARVED';
+    f.graceTimer = CONFIG.RUSH.GRACE_DURATION; // 4s initial grace period!
+    f.starvedPopupTimer = 0;
+
+    this.hotRush.phase = 'ACTIVE';
+    this.hotRush.timer = CONFIG.RUSH.ACTIVE_DURATION;
+
+    Audio.playRushSiren();
+    this.addPopup(`★ HOT RUSH LIVE! +$${f.rushBonus} ★`, f.center, 4.0, CONFIG.WORLD.FLEXO_Z, '#facc15', 2.4);
+  }
+
+  updateHotRush(dt) {
+    if (!this.hotRush) {
+      for (let i = 0; i < this.rushSchedule.length; i++) {
+        const r = this.rushSchedule[i];
+        if (!r.fired && this.shiftTimer >= r.triggerTime) {
+          r.fired = true;
+          this.triggerHotRushPreAlert();
+          break;
+        }
+      }
+      return;
+    }
+
+    this.hotRush.timer -= dt;
+    if (this.hotRush.phase === 'PRE_ALERT' && this.hotRush.timer <= 0) {
+      this.activateHotRush();
+    }
+  }
+
   updateFlexos(dt) {
     this.flexos.forEach(f => {
       if (!f.isUnlocked) return;
@@ -749,41 +911,60 @@ export class SimulationEngine {
       f.activeTime += dt;
       this.shiftStats.totalLineActiveTime += dt;
 
-      // Pallet sliding animation countdown
       if (f.palletSlideAnim > 0) {
-        f.palletSlideAnim += dt * 1.5;
+        f.palletSlideAnim += dt * 1.4;
         if (f.palletSlideAnim >= 1.0) f.palletSlideAnim = 0;
       }
 
+      // Active Hot Rush Deadline Countdown
       if (f.isRush) {
         f.rushTimer -= dt;
-        if (f.rushTimer <= 0) f.isRush = false;
+        if (f.rushTimer <= 0) {
+          f.isRush = false;
+          if (this.hotRush && this.hotRush.flexoIndex === f.id - 1) {
+            this.hotRush = null;
+          }
+          const pen = CONFIG.RUSH.MISSED_PENALTY;
+          this.cash = Math.max(0, this.cash - pen);
+          this.shiftStats.rushMissedPenalty += pen;
+          Audio.playWrongGrade();
+          this.addPopup(`RUSH MISSED! -$${pen}`, f.center, 3.8, CONFIG.WORLD.FLEXO_Z, '#f87171', 2.0);
+        }
       }
 
-      // 1. CHANGEOVER State
+      // 1. CHANGEOVER
       if (f.state === 'CHANGEOVER') {
         f.changeoverTimer -= dt;
         if (f.changeoverTimer <= 0) {
           f.state = f.hopperSheets > 0 ? 'RUNNING' : 'STARVED';
           f.graceTimer = CONFIG.FLEXO.CHANGEOVER_GRACE_TIME;
-          this.addPopup('SETUP COMPLETE: ' + f.requiredGrade.code, f.center, 90, '#29b6f6', 1.5);
+          this.addPopup(`SETUP COMPLETE: ${f.requiredGrade.code}`, f.center, 3.4, CONFIG.WORLD.FLEXO_Z, '#38bdf8', 1.5);
           Audio.playHydraulicHiss();
         }
-        return; // do not increment theoreticalMaxBoxes or produce during changeover
+        return;
       }
 
-      // Increment theoretical max only when NOT in changeover
-      const drainRate = CONFIG.FLEXO.BOXES_PER_SEC_BASE * (1 + (this.shiftNumber - 1) * 0.04);
-      this.shiftStats.theoreticalMaxBoxes += drainRate * dt;
+      // Note: theoreticalMaxBoxes stays at baseline 1x so 2x Rush speed rewards extra Performance OEE!
+      const baseDrainRate = CONFIG.FLEXO.BOXES_PER_SEC_BASE * (1 + (this.shiftNumber - 1) * 0.04);
+      this.shiftStats.theoreticalMaxBoxes += baseDrainRate * dt;
+      const effectiveDrainRate = f.isRush ? baseDrainRate * CONFIG.RUSH.SPEED_MULTIPLIER : baseDrainRate;
 
-      // 2. JAMMED State (Counts toward downtime & hurts OEE!)
+      // 2. JAMMED
       if (f.state === 'JAMMED') {
         f.starvedTime += dt;
         this.shiftStats.totalDowntime += dt;
         f.smokeTimer += dt;
-        if (f.smokeTimer >= 0.15) {
+        if (f.smokeTimer >= 0.14) {
           f.smokeTimer = 0;
-          this.addParticle(f.center + (Math.random() * 16 - 8), 110, '#9e9e9e', 2.0, 0.4);
+          this.addParticle(
+            f.center + (Math.random() - 0.5) * 1.2,
+            2.4,
+            CONFIG.WORLD.FLEXO_Z,
+            '#94a3b8',
+            0.22,
+            0.7,
+            'smoke'
+          );
         }
         return;
       }
@@ -792,7 +973,7 @@ export class SimulationEngine {
         f.graceTimer -= dt;
       }
 
-      // 3. STARVED State (Hopper = 0)
+      // 3. STARVED
       if (f.hopperSheets <= 0) {
         f.state = 'STARVED';
         if (f.graceTimer <= 0) {
@@ -802,12 +983,16 @@ export class SimulationEngine {
           this.shiftStats.downtimePenalty += pen;
           this.cash = Math.max(0, this.cash - pen);
 
-          if (Math.random() < 0.04) {
-            this.addPopup('-$' + pen.toFixed(0) + ' DOWNTIME', f.center, 120, '#ef5350', 0.8);
+          f.starvedPopupTimer = (f.starvedPopupTimer || 0) + dt;
+          if (f.starvedPopupTimer >= 2.0) {
+            f.starvedPopupTimer = 0;
+            this.addPopup('STARVED! -$6/s', f.center, 3.3, CONFIG.WORLD.FLEXO_Z, '#f87171', 1.1);
           }
         }
         return;
       }
+
+      f.starvedPopupTimer = 0;
 
       // 4. RUNNING / LOW HOPPER
       const hopperCapacitySheets = f.maxHopper * f.requiredGrade.stackSheets;
@@ -815,26 +1000,22 @@ export class SimulationEngine {
       const previousState = f.state;
       f.state = fillRatio < CONFIG.FLEXO.LOW_HOPPER_THRESHOLD ? 'LOW_HOPPER' : 'RUNNING';
 
-      // Play low hopper beep once on transition
       if (previousState === 'RUNNING' && f.state === 'LOW_HOPPER') {
         Audio.playLowHopperBeep();
       }
 
-      // Drain sheets smoothly into boxes
-      const boxesToFeed = drainRate * dt;
+      const boxesToFeed = effectiveDrainRate * dt;
       f.hopperSheets -= boxesToFeed;
       f.boxesFedInJob += boxesToFeed;
       f.boxesShippedInPallet += boxesToFeed;
-      this.shiftStats.totalBoxesProduced += boxesToFeed; // Continuous OEE performance tracking!
+      this.shiftStats.totalBoxesProduced += boxesToFeed;
 
-      // Pallet completed (200 boxes ship!)
       if (f.boxesShippedInPallet >= CONFIG.FLEXO.BOXES_PER_PALLET) {
         f.boxesShippedInPallet -= CONFIG.FLEXO.BOXES_PER_PALLET;
         f.palletSlideAnim = 0.01;
         this.shipPallet(f);
       }
 
-      // Job order completed -> Promote NEXT grade and start changeover
       const totalJobSheets = f.orderTotalStacks * f.requiredGrade.stackSheets;
       if (f.boxesFedInJob >= totalJobSheets) {
         this.completeFlexoOrder(f);
@@ -849,76 +1030,116 @@ export class SimulationEngine {
     const totalRev = baseRev * rushMultiplier;
 
     this.shiftStats.grossRevenue += totalRev;
-    if (flexo.isRush) {
-      this.shiftStats.rushBonuses += (totalRev - baseRev);
-    }
     this.cash += totalRev;
 
     Audio.playCashChime();
-    this.addPopup(`+$${totalRev.toFixed(0)} SHIP!`, flexo.center, 50, '#ffd54f', 1.2);
+    this.addPopup(`+$${totalRev.toFixed(0)} SHIP!`, flexo.center, 3.6, CONFIG.WORLD.SHIPPING_Z, '#fde047', 1.2);
   }
 
-  // Job Order Completed -> Clean Changeover
   completeFlexoOrder(flexo) {
-    const bonus = flexo.requiredGrade.completionBonus * (flexo.isRush ? 2 : 1);
-    this.shiftStats.jobBonuses += bonus;
-    this.cash += bonus;
+    if (flexo.isRush) {
+      const rushBonus = flexo.rushBonus || flexo.requiredGrade.rushBonus;
+      this.shiftStats.rushOrdersCompleted++;
+      this.shiftStats.rushBonuses += rushBonus;
+      this.cash += rushBonus;
 
-    this.addPopup(`JOB DONE! +$${bonus}`, flexo.center, 70, '#66bb6a', 1.6);
-    Audio.playCashChime();
+      flexo.isRush = false;
+      flexo.rushTimer = 0;
+      if (this.hotRush && this.hotRush.flexoIndex === flexo.id - 1) {
+        this.hotRush = null;
+      }
 
-    // Clean hopper out on changeover
+      // Celebratory green confetti particles
+      for (let i = 0; i < 14; i++) {
+        this.addParticle(
+          flexo.center + (Math.random() - 0.5) * 2.0,
+          2.8 + Math.random() * 0.8,
+          CONFIG.WORLD.FLEXO_Z,
+          i % 2 === 0 ? '#4ade80' : '#facc15',
+          0.16,
+          0.9,
+          'confetti'
+        );
+      }
+
+      this.addPopup(`RUSH CRUSHED! +$${rushBonus}`, flexo.center, 4.0, CONFIG.WORLD.FLEXO_Z, '#4ade80', 2.2);
+      Audio.playCashChime();
+    } else {
+      const bonus = flexo.requiredGrade.completionBonus;
+      this.shiftStats.jobBonuses += bonus;
+      this.cash += bonus;
+      this.addPopup(`JOB DONE! +$${bonus}`, flexo.center, 3.8, CONFIG.WORLD.FLEXO_Z, '#4ade80', 1.6);
+      Audio.playCashChime();
+    }
+
     flexo.hopperSheets = 0;
     flexo.boxesFedInJob = 0;
     flexo.state = 'CHANGEOVER';
     flexo.changeoverTimer = this.changeoverDuration;
 
-    // Promote NEXT grade to CURRENT required grade
     flexo.requiredGrade = flexo.nextGrade || this.getRandomUnlockedGrade();
-    // Roll fresh NEXT grade
     flexo.nextGrade = this.getRandomNextGrade(flexo.requiredGrade);
     flexo.orderTotalStacks = Math.floor(Math.random() * (flexo.requiredGrade.orderStacksMax - flexo.requiredGrade.orderStacksMin + 1)) + flexo.requiredGrade.orderStacksMin;
   }
 
-  // Auto-Feeder AGV Shuttle
+  // Smart Cross-Bay Auto-Feeder AGV Shuttle (scans ALL unlocked WIP lanes!)
   updateAutoFeeder(dt) {
     if (!this.autoFeeder.unlocked) return;
 
     if (this.autoFeeder.status === 'idle') {
       for (let b = 1; b <= this.autoFeeder.maxBay; b++) {
         const flexo = this.flexos[b - 1];
-        const wip = this.wipLanes[b - 1];
-        // Skip if flexo is in changeover or jammed
-        if (flexo && flexo.isUnlocked && flexo.state !== 'CHANGEOVER' && flexo.state !== 'JAMMED' && wip && wip.isUnlocked && wip.stacks.length > 0) {
-          const hopperCapacitySheets = flexo.maxHopper * flexo.requiredGrade.stackSheets;
-          const totalJobSheets = flexo.orderTotalStacks * flexo.requiredGrade.stackSheets;
-          const orderSheetsRemaining = Math.max(0, totalJobSheets - flexo.boxesFedInJob);
+        if (!flexo || !flexo.isUnlocked || flexo.state === 'CHANGEOVER' || flexo.state === 'JAMMED') continue;
 
-          // Skip if hopper already covers remaining job needs
-          if (flexo.hopperSheets >= orderSheetsRemaining) continue;
+        const hopperCapacitySheets = flexo.maxHopper * flexo.requiredGrade.stackSheets;
+        const totalJobSheets = flexo.orderTotalStacks * flexo.requiredGrade.stackSheets;
+        const orderSheetsRemaining = Math.max(0, totalJobSheets - flexo.boxesFedInJob);
+        if (flexo.hopperSheets >= orderSheetsRemaining) continue;
+        if (flexo.hopperSheets >= hopperCapacitySheets * CONFIG.AUTO_FEEDER.TRIGGER_THRESHOLD) continue;
 
-          if (flexo.hopperSheets < hopperCapacitySheets * CONFIG.AUTO_FEEDER.TRIGGER_THRESHOLD) {
-            const candidate = wip.stacks[0];
-            if (candidate && !candidate.isWarped && candidate.grade.code === flexo.requiredGrade.code) {
-              this.autoFeeder.status = 'transferring';
-              this.autoFeeder.bayIndex = b;
-              this.autoFeeder.progress = 0;
-              this.autoFeeder.stack = wip.stacks.shift();
-              Audio.playRollerTransfer();
-              break;
+        // Scan ALL unlocked WIP lanes' front (index 0) stack, preferring same bay first then closest
+        let bestLane = null;
+        let bestDist = Infinity;
+        for (let w = 0; w < this.wipLanes.length; w++) {
+          const lane = this.wipLanes[w];
+          if (!lane.isUnlocked || lane.stacks.length === 0) continue;
+          const front = lane.stacks[0];
+          if (front && !front.isWarped && front.grade.code === flexo.requiredGrade.code) {
+            const dist = Math.abs(lane.center - flexo.center);
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestLane = lane;
             }
           }
+        }
+
+        if (bestLane) {
+          this.autoFeeder.status = 'transferring';
+          this.autoFeeder.sourceBay = bestLane.bayId;
+          this.autoFeeder.targetBay = flexo.bayId;
+          this.autoFeeder.progress = 0;
+          this.autoFeeder.stack = bestLane.stacks.shift();
+          Audio.playRollerTransfer();
+          break;
         }
       }
     } else if (this.autoFeeder.status === 'transferring') {
       this.autoFeeder.progress += dt / this.autoFeeder.transferSpeed;
       if (this.autoFeeder.progress >= 1.0) {
-        const flexo = this.flexos[this.autoFeeder.bayIndex - 1];
+        const flexo = this.flexos[this.autoFeeder.targetBay - 1];
         if (flexo && this.autoFeeder.stack) {
-          flexo.hopperSheets += this.autoFeeder.stack.sheets;
-          this.shiftStats.goodStacksFed++;
-          this.addPopup('AUTO-FED!', flexo.center, 150, '#29b6f6', 1.0);
-          Audio.playHydraulicHiss();
+          if (flexo.state !== 'CHANGEOVER' && this.autoFeeder.stack.grade.code === flexo.requiredGrade.code) {
+            flexo.hopperSheets += this.autoFeeder.stack.sheets;
+            this.shiftStats.goodStacksFed++;
+            if (flexo.state === 'STARVED') flexo.state = 'RUNNING';
+            this.addPopup('AGV AUTO-FED!', flexo.center, 2.5, CONFIG.WORLD.HOPPER_Z, '#38bdf8', 1.0);
+            Audio.playHydraulicHiss();
+          } else {
+            const srcLane = this.wipLanes[this.autoFeeder.sourceBay - 1];
+            if (srcLane && srcLane.isUnlocked && srcLane.stacks.length < srcLane.capacity) {
+              srcLane.stacks.unshift(this.autoFeeder.stack);
+            }
+          }
         }
         this.autoFeeder.stack = null;
         this.autoFeeder.status = 'idle';
@@ -929,6 +1150,17 @@ export class SimulationEngine {
   updateBaler(dt) {
     if (this.baler.isCrushing) {
       this.baler.ramAnim += dt / CONFIG.BALER.CRUSH_ANIM_DURATION;
+      if (Math.random() < 0.45) {
+        this.addParticle(
+          CONFIG.BAYS[7].center + (Math.random() - 0.5) * 1.4,
+          1.4,
+          CONFIG.WORLD.BALER_Z + 1.0,
+          '#b48350',
+          0.14,
+          0.45,
+          'confetti'
+        );
+      }
       if (this.baler.ramAnim >= 1.0) {
         this.baler.ramAnim = 0;
         this.baler.isCrushing = false;
@@ -938,6 +1170,7 @@ export class SimulationEngine {
 
   updateRandomEvents(dt) {
     if (!this.activeEvent) {
+      if (this.hotRush) return; // Never start secondary event over Hot Rush
       for (let i = 0; i < this.eventSchedule.length; i++) {
         const ev = this.eventSchedule[i];
         if (!ev.fired && this.shiftTimer >= ev.triggerTime) {
@@ -949,7 +1182,7 @@ export class SimulationEngine {
     } else {
       this.activeEvent.timer -= dt;
       if (this.activeEvent.timer <= 0) {
-        this.addPopup('EVENT CONCLUDED', 320, 340, '#81c784', 1.2);
+        this.addPopup('EVENT CONCLUDED', 0, 3.2, 0, '#4ade80', 1.2);
         this.activeEvent = null;
       }
     }
@@ -960,7 +1193,7 @@ export class SimulationEngine {
 
     switch (type) {
       case 'FLEXO_JAM': {
-        const running = this.flexos.filter(f => f.isUnlocked && f.state !== 'JAMMED' && f.state !== 'CHANGEOVER');
+        const running = this.flexos.filter(f => f.isUnlocked && !f.isRush && f.state !== 'JAMMED' && f.state !== 'CHANGEOVER');
         if (running.length > 0) {
           const target = running[Math.floor(Math.random() * running.length)];
           target.state = 'JAMMED';
@@ -970,25 +1203,9 @@ export class SimulationEngine {
             type: 'FLEXO_JAM',
             name: `JAM AT LINE ${target.id}!`,
             timer: 30.0,
-            desc: `Line ${target.id} jammed! Park at bay & hold [E] to fix.`
+            desc: `Hold [E] at Bay ${target.id} to clear`
           };
-          this.addPopup(`LINE ${target.id} JAMMED!`, target.center, 100, '#ef5350', 2.0);
-        }
-        break;
-      }
-      case 'RUSH_ORDER': {
-        const unlocked = this.flexos.filter(f => f.isUnlocked && f.state !== 'CHANGEOVER');
-        if (unlocked.length > 0) {
-          const target = unlocked[Math.floor(Math.random() * unlocked.length)];
-          target.isRush = true;
-          target.rushTimer = CONFIG.EVENTS.RUSH_ORDER_DURATION;
-          this.activeEvent = {
-            type: 'RUSH_ORDER',
-            name: `RUSH 2x: LINE ${target.id}`,
-            timer: CONFIG.EVENTS.RUSH_ORDER_DURATION,
-            desc: `2x Revenue for Line ${target.id} shipments!`
-          };
-          this.addPopup('RUSH ORDER 2x!', target.center, 100, '#ffd700', 2.2);
+          this.addPopup(`LINE ${target.id} JAMMED!`, target.center, 3.5, CONFIG.WORLD.FLEXO_Z, '#f87171', 2.0);
         }
         break;
       }
@@ -997,30 +1214,30 @@ export class SimulationEngine {
           type: 'WARPED_RUN',
           name: 'WARPED BOARD RUN!',
           timer: CONFIG.EVENTS.WARPED_RUN_DURATION,
-          desc: 'High warped board rate! Route rejects to Scrap Baler (Bay 7).'
+          desc: 'Route bent (!) stacks to Scrap Baler'
         };
-        this.addPopup('WARPED BOARD RUN DETECTED!', 320, 200, '#ff9800', 2.0);
+        this.addPopup('WARPED BOARD RUN!', CONFIG.BAYS[0].center, 3.6, CONFIG.WORLD.STACKER_Z, '#fb923c', 2.0);
         break;
       }
       case 'KNIFE_CHANGE': {
         this.corrugator.pausedTimer = CONFIG.EVENTS.KNIFE_CHANGE_DURATION;
         this.activeEvent = {
           type: 'KNIFE_CHANGE',
-          name: 'CORRUGATOR KNIFE CHANGE',
+          name: 'KNIFE CHANGE (10s)',
           timer: CONFIG.EVENTS.KNIFE_CHANGE_DURATION,
-          desc: 'Corrugator paused 10s for knife change. Catch up on WIP!'
+          desc: 'Stacker paused 10s'
         };
-        this.addPopup('KNIFE CHANGE PAUSE (10s)', 56, 100, '#29b6f6', 2.0);
+        this.addPopup('KNIFE CHANGE PAUSE', CONFIG.BAYS[0].center, 3.5, CONFIG.WORLD.STACKER_Z, '#38bdf8', 2.0);
         break;
       }
       case 'FATIGUE': {
         this.activeEvent = {
           type: 'FATIGUE',
-          name: 'LOW BATTERY / HIGH DEMAND',
+          name: 'LOW BATTERY',
           timer: CONFIG.EVENTS.FATIGUE_DURATION,
-          desc: 'Cart speed reduced 15% briefly.'
+          desc: 'PTC speed -15%'
         };
-        this.addPopup('LOW BATTERY ALERT!', 320, 200, '#ff7043', 2.0);
+        this.addPopup('LOW BATTERY (-15% SPD)', this.cart.x, 2.8, 0, '#fb923c', 2.0);
         break;
       }
     }
@@ -1031,81 +1248,52 @@ export class SimulationEngine {
   handleActionUp() {
     if (this.cart.transferAnim) return;
     const bayId = this.cart.activeBay;
-
-    if (bayId === 0) {
-      this.grabFromStacker('upper');
-      return;
-    }
-    if (bayId >= 1 && bayId <= 6) {
-      this.feedToFlexo(bayId - 1);
-      return;
-    }
-    if (bayId === 7) {
-      this.dumpToBaler();
-      return;
-    }
+    if (bayId === 0) { this.grabFromStacker('upper'); return; }
+    if (bayId >= 1 && bayId <= 6) { this.feedToFlexo(bayId - 1); return; }
+    if (bayId === 7) this.dumpToBaler();
   }
 
   handleActionDown() {
     if (this.cart.transferAnim) return;
     const bayId = this.cart.activeBay;
-
-    if (bayId === 0) {
-      this.grabFromStacker('lower');
-      return;
-    }
-    if (bayId >= 1 && bayId <= 6) {
-      this.depositToWip(bayId - 1);
-      return;
-    }
-    if (bayId === 7) {
-      this.dumpToBaler();
-      return;
-    }
+    if (bayId === 0) { this.grabFromStacker('lower'); return; }
+    if (bayId >= 1 && bayId <= 6) { this.depositToWip(bayId - 1); return; }
+    if (bayId === 7) this.dumpToBaler();
   }
 
   handleActionSpace() {
     if (this.cart.transferAnim) return;
     const bayId = this.cart.activeBay;
-
-    if (bayId === 0) {
-      this.grabFromStacker('smart');
-      return;
-    }
-    if (bayId >= 1 && bayId <= 6) {
-      this.pullFromWip(bayId - 1);
-      return;
-    }
-    if (bayId === 7) {
-      this.dumpToBaler();
-      return;
-    }
+    if (bayId === 0) { this.grabFromStacker('smart'); return; }
+    if (bayId >= 1 && bayId <= 6) { this.pullFromWip(bayId - 1); return; }
+    if (bayId === 7) this.dumpToBaler();
   }
 
   handleActionSwap() {
     if (this.cart.twinBed) {
       this.cart.activeBed = 1 - this.cart.activeBed;
       Audio.playHydraulicHiss();
-      this.addPopup(`BED ${this.cart.activeBed === 0 ? 'A' : 'B'} ACTIVE`, this.cart.x, 190, '#ce93d8', 0.8);
+      this.addPopup(`BED ${this.cart.activeBed === 0 ? 'A' : 'B'} ACTIVE`, this.cart.x, 2.4, 0, '#c084fc', 0.8);
     }
   }
 
-  // Grab from Corrugator Stacker (Bay 0) with smart oldest comparison
   grabFromStacker(preference = 'smart') {
     const maxCapacity = this.cart.twinBed ? 2 : 1;
     if (this.cart.stacks.length >= maxCapacity) {
-      this.addPopup('CART FULL!', 56, 190, '#ef5350', 0.8);
+      this.addPopup('CART FULL!', CONFIG.BAYS[0].center, 2.5, 0, '#f87171', 0.8);
       Audio.playWrongGrade();
       return;
     }
 
     let sourceQueue = null;
+    let isLower = false;
     if (preference === 'upper' || !this.corrugator.isDualKnife) {
       sourceQueue = this.corrugator.upperQueue.length > 0 ? this.corrugator.upperQueue : this.corrugator.lowerQueue;
+      isLower = (sourceQueue === this.corrugator.lowerQueue);
     } else if (preference === 'lower') {
       sourceQueue = this.corrugator.lowerQueue.length > 0 ? this.corrugator.lowerQueue : this.corrugator.upperQueue;
+      isLower = (sourceQueue === this.corrugator.lowerQueue);
     } else {
-      // Smart: Compare genuine oldest stack between upper & lower
       const uStack = this.corrugator.upperQueue[0];
       const lStack = this.corrugator.lowerQueue[0];
       if (uStack && lStack) {
@@ -1113,23 +1301,27 @@ export class SimulationEngine {
       } else {
         sourceQueue = this.corrugator.upperQueue.length > 0 ? this.corrugator.upperQueue : this.corrugator.lowerQueue;
       }
+      isLower = (sourceQueue === this.corrugator.lowerQueue);
     }
 
     if (!sourceQueue || sourceQueue.length === 0) {
-      this.addPopup('STACKER EMPTY', 56, 190, '#9e9e9e', 0.8);
+      this.addPopup('STACKER EMPTY', CONFIG.BAYS[0].center, 2.5, 0, '#94a3b8', 0.8);
       return;
     }
 
     const stack = sourceQueue.shift();
     Audio.playRollerTransfer();
+    const deckOffsetX = this.corrugator.isDualKnife ? (isLower ? 0.8 : -0.8) : 0;
 
     this.cart.transferAnim = {
-      fromX: 56,
-      fromY: 154,
+      fromX: CONFIG.BAYS[0].center + deckOffsetX,
+      fromY: 0.9,
+      fromZ: CONFIG.WORLD.STACKER_Z + 1.0,
       toX: this.cart.x,
-      toY: CONFIG.LAYOUT.RAIL_CORRIDOR.railY,
+      toY: 0.95,
+      toZ: CONFIG.WORLD.RAIL_Z,
       progress: 0,
-      stack: stack,
+      stack,
       onComplete: () => {
         this.cart.stacks.push(stack);
         Audio.playHydraulicHiss();
@@ -1137,43 +1329,39 @@ export class SimulationEngine {
     };
   }
 
-  // Feed stack UP into Flexo Infeed Hopper (Bays 1-6)
   feedToFlexo(flexoIndex) {
     const flexo = this.flexos[flexoIndex];
     if (!flexo || !flexo.isUnlocked) {
-      this.addPopup('LINE LOCKED', this.cart.x, 170, '#9e9e9e', 0.8);
+      this.addPopup('LINE LOCKED', this.cart.x, 2.5, -1.5, '#94a3b8', 0.8);
       return;
     }
 
     if (flexo.state === 'CHANGEOVER') {
-      this.addPopup('LINE IN CHANGEOVER', flexo.center, 160, '#29b6f6', 0.8);
+      this.addPopup('LINE IN CHANGEOVER', flexo.center, 2.6, CONFIG.WORLD.HOPPER_Z, '#38bdf8', 0.8);
       Audio.playWrongGrade();
       return;
     }
 
     if (this.cart.stacks.length === 0) {
-      this.addPopup('CART EMPTY', this.cart.x, 190, '#9e9e9e', 0.8);
+      this.addPopup('CART EMPTY', this.cart.x, 2.4, 0, '#94a3b8', 0.8);
       return;
     }
 
-    // Check order completion limit (prevent old-grade cheating)
     const totalJobSheets = flexo.orderTotalStacks * flexo.requiredGrade.stackSheets;
     const orderSheetsRemaining = Math.max(0, totalJobSheets - flexo.boxesFedInJob);
     if (flexo.hopperSheets >= orderSheetsRemaining) {
-      this.addPopup('ORDER FULL (WASH-UP NEXT)', flexo.center, 160, '#ffca28', 1.0);
+      this.addPopup('ORDER FULL — WASH-UP NEXT', flexo.center, 2.7, CONFIG.WORLD.HOPPER_Z, '#fde047', 1.0);
       Audio.playWrongGrade();
       return;
     }
 
-    // Check hopper capacity
     const hopperCapSheets = flexo.maxHopper * flexo.requiredGrade.stackSheets;
     if (flexo.hopperSheets >= hopperCapSheets) {
-      this.addPopup('HOPPER FULL!', flexo.center, 160, '#ef5350', 0.8);
+      this.addPopup('HOPPER FULL!', flexo.center, 2.7, CONFIG.WORLD.HOPPER_Z, '#f87171', 0.8);
       Audio.playWrongGrade();
       return;
     }
 
-    // Prioritize matching bed on Twin-Bed
     let stackIndex = 0;
     if (this.cart.twinBed && this.cart.stacks.length === 2) {
       if (this.cart.stacks[1].grade.code === flexo.requiredGrade.code && !this.cart.stacks[1].isWarped) {
@@ -1184,13 +1372,13 @@ export class SimulationEngine {
     const stack = this.cart.stacks[stackIndex];
 
     if (stack.isWarped) {
-      this.addPopup('WARPED BOARD! (REJECT)', flexo.center, 160, '#ef5350', 1.2);
+      this.addPopup('WARPED BOARD! (REJECT)', flexo.center, 2.7, CONFIG.WORLD.HOPPER_Z, '#f87171', 1.2);
       Audio.playWrongGrade();
       return;
     }
 
     if (stack.grade.code !== flexo.requiredGrade.code) {
-      this.addPopup('WRONG GRADE! (' + flexo.requiredGrade.code + ' REQ)', flexo.center, 160, '#ef5350', 1.2);
+      this.addPopup(`WRONG GRADE! (${flexo.requiredGrade.code} REQ)`, flexo.center, 2.7, CONFIG.WORLD.HOPPER_Z, '#f87171', 1.2);
       Audio.playWrongGrade();
       return;
     }
@@ -1200,11 +1388,13 @@ export class SimulationEngine {
 
     this.cart.transferAnim = {
       fromX: this.cart.x,
-      fromY: CONFIG.LAYOUT.RAIL_CORRIDOR.railY,
+      fromY: 0.95,
+      fromZ: CONFIG.WORLD.RAIL_Z,
       toX: flexo.center,
-      toY: 164,
+      toY: 0.95,
+      toZ: CONFIG.WORLD.HOPPER_Z,
       progress: 0,
-      stack: stack,
+      stack,
       onComplete: () => {
         flexo.hopperSheets += stack.sheets;
         this.shiftStats.goodStacksFed++;
@@ -1212,25 +1402,26 @@ export class SimulationEngine {
           flexo.state = 'RUNNING';
         }
         Audio.playHydraulicHiss();
-        this.addPopup('FED ' + stack.grade.code, flexo.center, 160, '#66bb6a', 0.9);
+        this.addPopup(`FED ${stack.grade.code}`, flexo.center, 2.5, CONFIG.WORLD.HOPPER_Z, '#4ade80', 0.9);
       }
     };
   }
 
+  // True LIFO Roller Conveyor Deposit (pushes to aisle Slot 0, shifts existing stacks deeper)
   depositToWip(wipIndex) {
     const lane = this.wipLanes[wipIndex];
     if (!lane || !lane.isUnlocked) {
-      this.addPopup('WIP LANE LOCKED', this.cart.x, 250, '#9e9e9e', 0.8);
+      this.addPopup('WIP LANE LOCKED', this.cart.x, 2.2, 2.2, '#94a3b8', 0.8);
       return;
     }
 
     if (this.cart.stacks.length === 0) {
-      this.addPopup('CART EMPTY', this.cart.x, 190, '#9e9e9e', 0.8);
+      this.addPopup('CART EMPTY', this.cart.x, 2.4, 0, '#94a3b8', 0.8);
       return;
     }
 
     if (lane.stacks.length >= lane.capacity) {
-      this.addPopup('WIP LANE FULL!', lane.center, 250, '#ef5350', 0.8);
+      this.addPopup('WIP LANE FULL!', lane.center, 2.2, CONFIG.WORLD.WIP_SLOT_Z[0], '#f87171', 0.8);
       Audio.playWrongGrade();
       return;
     }
@@ -1242,37 +1433,45 @@ export class SimulationEngine {
     const stack = this.cart.stacks.splice(stackIndex, 1)[0];
     Audio.playRollerTransfer();
 
+    const aisleSlotZ = CONFIG.WORLD.WIP_SLOT_Z[0];
+    stack._visZ = CONFIG.WORLD.RAIL_Z;
+
     this.cart.transferAnim = {
       fromX: this.cart.x,
-      fromY: CONFIG.LAYOUT.RAIL_CORRIDOR.railY,
+      fromY: 0.95,
+      fromZ: CONFIG.WORLD.RAIL_Z,
       toX: lane.center,
-      toY: 260 + lane.stacks.length * 24,
+      toY: 0.44,
+      toZ: aisleSlotZ,
       progress: 0,
-      stack: stack,
+      stack,
       onComplete: () => {
-        lane.stacks.push(stack);
+        stack._visZ = aisleSlotZ;
+        // LIFO unshift: pushes onto index 0 (aisle end), existing stacks smoothly glide 1 slot deeper!
+        lane.stacks.unshift(stack);
         Audio.playHydraulicHiss();
-        this.addPopup('STORED ' + stack.grade.code, lane.center, 260, '#29b6f6', 0.9);
+        this.addPopup(`STORED ${stack.grade.code}`, lane.center, 2.2, aisleSlotZ, '#38bdf8', 0.9);
       }
     };
   }
 
+  // True LIFO Roller Conveyor Pull (pulls front Slot 0, deeper stacks smoothly advance forward)
   pullFromWip(wipIndex) {
     const lane = this.wipLanes[wipIndex];
     if (!lane || !lane.isUnlocked) {
-      this.addPopup('WIP LANE LOCKED', this.cart.x, 250, '#9e9e9e', 0.8);
+      this.addPopup('WIP LANE LOCKED', this.cart.x, 2.2, 2.2, '#94a3b8', 0.8);
       return;
     }
 
     const maxCap = this.cart.twinBed ? 2 : 1;
     if (this.cart.stacks.length >= maxCap) {
-      this.addPopup('CART FULL!', this.cart.x, 190, '#ef5350', 0.8);
+      this.addPopup('CART FULL!', this.cart.x, 2.4, 0, '#f87171', 0.8);
       Audio.playWrongGrade();
       return;
     }
 
     if (lane.stacks.length === 0) {
-      this.addPopup('WIP LANE EMPTY', lane.center, 250, '#9e9e9e', 0.8);
+      this.addPopup('WIP LANE EMPTY', lane.center, 2.2, CONFIG.WORLD.WIP_SLOT_Z[0], '#94a3b8', 0.8);
       return;
     }
 
@@ -1281,22 +1480,24 @@ export class SimulationEngine {
 
     this.cart.transferAnim = {
       fromX: lane.center,
-      fromY: 260,
+      fromY: 0.44,
+      fromZ: CONFIG.WORLD.WIP_SLOT_Z[0],
       toX: this.cart.x,
-      toY: CONFIG.LAYOUT.RAIL_CORRIDOR.railY,
+      toY: 0.95,
+      toZ: CONFIG.WORLD.RAIL_Z,
       progress: 0,
-      stack: stack,
+      stack,
       onComplete: () => {
         this.cart.stacks.push(stack);
         Audio.playHydraulicHiss();
-        this.addPopup('PULLED ' + stack.grade.code, this.cart.x, 190, '#66bb6a', 0.9);
+        this.addPopup(`PULLED ${stack.grade.code}`, this.cart.x, 2.4, 0, '#4ade80', 0.9);
       }
     };
   }
 
   dumpToBaler() {
     if (this.cart.stacks.length === 0) {
-      this.addPopup('CART EMPTY', 596, 190, '#9e9e9e', 0.8);
+      this.addPopup('CART EMPTY', CONFIG.BAYS[7].center, 2.4, 0, '#94a3b8', 0.8);
       return;
     }
 
@@ -1306,21 +1507,33 @@ export class SimulationEngine {
     }
     const stack = this.cart.stacks.splice(stackIndex, 1)[0];
 
-    this.baler.isCrushing = true;
-    this.baler.ramAnim = 0;
-    Audio.playBalerCrush();
+    this.cart.transferAnim = {
+      fromX: this.cart.x,
+      fromY: 0.95,
+      fromZ: CONFIG.WORLD.RAIL_Z,
+      toX: CONFIG.BAYS[7].center,
+      toY: 1.4,
+      toZ: CONFIG.WORLD.BALER_Z + 0.6,
+      progress: 0,
+      stack,
+      onComplete: () => {
+        this.baler.isCrushing = true;
+        this.baler.ramAnim = 0;
+        Audio.playBalerCrush();
 
-    if (stack.isWarped) {
-      const bonus = CONFIG.CORRUGATOR.WARPED_BALER_BONUS;
-      this.shiftStats.balerBonuses += bonus;
-      this.cash += bonus;
-      this.addPopup(`+$${bonus} QC CATCH!`, 596, 120, '#66bb6a', 1.5);
-    } else {
-      this.addPopup('SCRAP BALED', 596, 120, '#ff9800', 1.0);
-    }
+        if (stack.isWarped) {
+          const bonus = CONFIG.CORRUGATOR.WARPED_BALER_BONUS;
+          this.shiftStats.balerBonuses += bonus;
+          this.cash += bonus;
+          this.addPopup(`+$${bonus} QC CATCH!`, CONFIG.BAYS[7].center, 3.4, CONFIG.WORLD.BALER_Z, '#4ade80', 1.5);
+        } else {
+          this.addPopup('SCRAP BALED', CONFIG.BAYS[7].center, 3.4, CONFIG.WORLD.BALER_Z, '#fb923c', 1.0);
+        }
+      }
+    };
+    Audio.playRollerTransfer();
   }
 
-  // Continuous Live OEE Calculation
   getLiveOEE() {
     const totalLineTime = Math.max(1, this.shiftStats.totalLineActiveTime);
     const downtime = Math.min(totalLineTime, this.shiftStats.totalDowntime);
@@ -1329,10 +1542,10 @@ export class SimulationEngine {
     const theoreticalMax = Math.max(1, this.shiftStats.theoreticalMaxBoxes);
     const performance = Math.max(0, Math.min(1.0, this.shiftStats.totalBoxesProduced / theoreticalMax));
 
-    // Quality: 100% when no scrap lost yet, and count pre-loaded starting stacks (2 per active flexo = 4+)
+    const unlockedCount = this.flexos.filter(f => f.isUnlocked).length || 2;
+    const startingStacks = unlockedCount * 2;
     const goodFed = this.shiftStats.goodStacksFed;
     const scrap = this.shiftStats.scrapLosses;
-    const startingStacks = 4; // pre-loaded shift-start hopper stacks
     let quality = 1.0;
     if (goodFed === 0 && scrap === 0) {
       quality = 1.0;
@@ -1344,7 +1557,6 @@ export class SimulationEngine {
     return { availability, performance, quality, overall };
   }
 
-  // End of Shift Summary & Save
   completeShift() {
     this.isShiftRunning = false;
     Audio.stopRailHum();
@@ -1368,7 +1580,7 @@ export class SimulationEngine {
     }
 
     const totalRev = this.shiftStats.grossRevenue + this.shiftStats.jobBonuses + this.shiftStats.rushBonuses + this.shiftStats.balerBonuses + bonusCash;
-    const totalPen = this.shiftStats.downtimePenalty + this.shiftStats.backlogPenalty;
+    const totalPen = this.shiftStats.downtimePenalty + this.shiftStats.backlogPenalty + this.shiftStats.rushMissedPenalty;
     const netEarnings = Math.max(0, totalRev - totalPen);
     this.shiftStats.netEarnings = netEarnings;
 
@@ -1376,13 +1588,12 @@ export class SimulationEngine {
       availability: live.availability,
       performance: live.performance,
       quality: live.quality,
-      overall: overall,
+      overall,
       grade: gradeObj.grade,
       gradeColor: gradeObj.color,
       bonusAwarded: bonusCash
     };
 
-    // Save with NEXT shift number so reload/continue advances to Shift N+1
     const nextShift = this.shiftNumber + 1;
     if (this.saveData) {
       this.saveData.careerBoxes = (this.saveData.careerBoxes || 0) + this.shiftStats.boxesShipped;
@@ -1412,28 +1623,41 @@ export class SimulationEngine {
     return true;
   }
 
-  addPopup(text, x, y, color = '#ffffff', maxLife = 1.0) {
+  addPopup(text, x, y, z = 0, color = '#ffffff', maxLife = 1.0) {
+    const isDuplicate = this.popups.some(p =>
+      p.text === text &&
+      Math.abs(p.x - x) < 1.5 &&
+      Math.abs(p.z - z) < 1.5 &&
+      (p.maxLife - p.life) < 0.4
+    );
+    if (isDuplicate) return;
+
     this.popups.push({
-      text: text,
-      x: x,
-      y: y,
-      vy: -25,
-      color: color,
+      text,
+      x,
+      y,
+      z,
+      vy: 0.9,
+      color,
       life: maxLife,
-      maxLife: maxLife
+      maxLife
     });
   }
 
-  addParticle(x, y, color = '#ffca28', size = 2, maxLife = 0.4) {
+  addParticle(x, y, z, color = '#fde047', size = 0.14, maxLife = 0.4, type = 'spark') {
+    const isSmoke = type === 'smoke';
     this.particles.push({
-      x: x,
-      y: y,
-      vx: (Math.random() - 0.5) * 40,
-      vy: (Math.random() - 0.5) * 40,
-      color: color,
-      size: size,
+      x,
+      y,
+      z,
+      vx: (Math.random() - 0.5) * (isSmoke ? 0.6 : 2.8),
+      vy: isSmoke ? 1.2 + Math.random() * 0.6 : (Math.random() * 2.2 + 0.4),
+      vz: (Math.random() - 0.5) * (isSmoke ? 0.6 : 2.4),
+      color,
+      size,
       life: maxLife,
-      maxLife: maxLife
+      maxLife,
+      gravity: isSmoke ? -0.3 : 7.5
     });
   }
 
@@ -1449,8 +1673,10 @@ export class SimulationEngine {
 
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const pt = this.particles[i];
+      pt.vy -= pt.gravity * dt;
       pt.x += pt.vx * dt;
-      pt.y += pt.vy * dt;
+      pt.y = Math.max(0.08, pt.y + pt.vy * dt);
+      pt.z += pt.vz * dt;
       pt.life -= dt;
       if (pt.life <= 0) {
         this.particles.splice(i, 1);

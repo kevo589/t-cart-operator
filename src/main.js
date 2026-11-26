@@ -1,25 +1,24 @@
-// main.js - Bootstrapper, canvas scaling, input handling, and main game loop
+// main.js - Bootstrapper, Three.js Scene Integration, Input, Raycast Tap-a-Bay & 60 FPS Loop
 
 import { CONFIG } from './config.js';
-import { loadAllSprites } from './sprites.js';
 import * as Audio from './audio.js';
 import { SimulationEngine } from './engine.js';
-import { FactoryRenderer } from './renderer.js';
+import { FactoryScene } from './scene.js';
 import { UIManager } from './ui.js';
 
-window.addEventListener('DOMContentLoaded', async () => {
-  // 0. Register Progressive Web App (PWA) Service Worker safely on HTTP/HTTPS
+window.addEventListener('DOMContentLoaded', () => {
+  // 0. Register Offline PWA Service Worker safely on HTTP/HTTPS
   if ('serviceWorker' in navigator && (window.location.protocol === 'http:' || window.location.protocol === 'https:')) {
     navigator.serviceWorker.register('./sw.js', { scope: './' })
       .then((reg) => {
-        console.log('T-Cart Service Worker active, scope:', reg.scope);
+        console.log('T-Cart 3D Service Worker active, scope:', reg.scope);
       })
       .catch((err) => {
         console.warn('Service Worker registration skipped:', err);
       });
   }
 
-  // Global Audio Unlocker for iOS Safari and mobile browsers (one-time on first user gesture)
+  // 1. One-time iOS Safari & Mobile Audio Unlock
   const unlockAudio = () => {
     Audio.initAudio();
   };
@@ -28,40 +27,18 @@ window.addEventListener('DOMContentLoaded', async () => {
   window.addEventListener('touchend', unlockAudio, { passive: true, once: true });
   window.addEventListener('keydown', unlockAudio, { passive: true, once: true });
 
-  // 1. Initialize Canvas & Pixel Scaling
-  const canvas = document.getElementById('game-canvas');
+  // 2. Initialize WebGL 3D Scene, Simulation Engine & SCADA UI
+  const canvas = document.getElementById('webgl-canvas');
+  const hmiLayer = document.getElementById('hmi-overlay-layer');
+  const popupLayer = document.getElementById('popup-overlay-layer');
 
-  function resizeCanvas() {
-    const windowWidth = window.innerWidth;
-    const windowHeight = window.innerHeight;
-    const targetAspect = 16 / 9;
-
-    const maxW = windowWidth * 0.98;
-    const maxH = windowHeight * 0.98;
-
-    let w = maxW;
-    let h = w / targetAspect;
-
-    if (h > maxH) {
-      h = maxH;
-      w = h * targetAspect;
-    }
-
-    canvas.style.width = `${Math.floor(w)}px`;
-    canvas.style.height = `${Math.floor(h)}px`;
-  }
-
-  window.addEventListener('resize', resizeCanvas);
-  resizeCanvas();
-
-  // 2. Load Real Assets & Procedural Fallbacks Concurrently
-  await loadAllSprites();
-
-  // 3. Instantiate Engine, Renderer & UI Manager
   const engine = new SimulationEngine();
-  const renderer = new FactoryRenderer(canvas);
-
-  const ui = new UIManager(engine, {
+  const scene = new FactoryScene(canvas, hmiLayer, popupLayer, {
+    onRequestGrade: (code) => {
+      engine.requestCorrugatorGrade(code);
+    }
+  });
+  const ui = new UIManager(engine, scene, {
     onStartShift: (shiftNum) => {
       engine.startShift(shiftNum);
     }
@@ -71,7 +48,19 @@ window.addEventListener('DOMContentLoaded', async () => {
     ui.showSummary(stats);
   };
 
-  // 4. Input State & Keyboard Listeners (with e.repeat suppression on discrete actions)
+  let needsImmediateRender = true;
+  window.addEventListener('resize', () => {
+    scene.resize();
+    needsImmediateRender = true;
+  });
+  window.addEventListener('orientationchange', () => {
+    setTimeout(() => {
+      scene.resize();
+      needsImmediateRender = true;
+    }, 100);
+  });
+
+  // 3. Keyboard Input (Continuous Movement + e.repeat Suppressed Actions)
   const inputState = {
     left: false,
     right: false,
@@ -80,10 +69,8 @@ window.addEventListener('DOMContentLoaded', async () => {
 
   window.addEventListener('keydown', (e) => {
     Audio.initAudio();
-
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
 
-    // Movement keys (allow holding)
     if (e.code === 'ArrowLeft' || e.code === 'KeyA') {
       inputState.left = true;
       return;
@@ -97,7 +84,6 @@ window.addEventListener('DOMContentLoaded', async () => {
       return;
     }
 
-    // Discrete action keys: ignore auto-repeats from OS
     if (e.repeat) return;
 
     switch (e.code) {
@@ -128,6 +114,26 @@ window.addEventListener('DOMContentLoaded', async () => {
         }
         break;
 
+      case 'Digit1':
+      case 'Numpad1':
+        if (engine.isShiftRunning && !engine.isPaused) engine.requestCorrugatorGrade('K');
+        break;
+
+      case 'Digit2':
+      case 'Numpad2':
+        if (engine.isShiftRunning && !engine.isPaused) engine.requestCorrugatorGrade('D');
+        break;
+
+      case 'Digit3':
+      case 'Numpad3':
+        if (engine.isShiftRunning && !engine.isPaused) engine.requestCorrugatorGrade('W');
+        break;
+
+      case 'Digit4':
+      case 'Numpad4':
+        if (engine.isShiftRunning && !engine.isPaused) engine.requestCorrugatorGrade('X');
+        break;
+
       case 'KeyP':
       case 'Escape':
         if (engine.isShiftRunning) {
@@ -147,19 +153,17 @@ window.addEventListener('DOMContentLoaded', async () => {
       case 'KeyA':
         inputState.left = false;
         break;
-
       case 'ArrowRight':
       case 'KeyD':
         inputState.right = false;
         break;
-
       case 'KeyE':
         inputState.fix = false;
         break;
     }
   });
 
-  // 5. Visibility Change: Silence Rail Hum & Auto-Pause on App Switch
+  // 4. Visibility Change: Silence Rail Hum & Auto-Pause on Tab Hide / App Switch
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       Audio.stopRailHum();
@@ -171,32 +175,31 @@ window.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
-  // 6. Tap-a-Bay Auto-Drive on Canvas
+  // 5. Three.js 3D Raycast Tap-a-Bay Auto-Drive
   canvas.addEventListener('pointerdown', (e) => {
     Audio.initAudio();
     if (!engine.isShiftRunning || engine.isPaused) return;
 
-    const rect = canvas.getBoundingClientRect();
     const clientX = e.clientX ?? (e.touches && e.touches[0] ? e.touches[0].clientX : null);
-    if (clientX === null) return;
+    const clientY = e.clientY ?? (e.touches && e.touches[0] ? e.touches[0].clientY : null);
+    if (clientX === null || clientY === null) return;
 
-    const normX = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const gameX = normX * CONFIG.CANVAS_WIDTH;
+    const worldX = scene.screenPointToWorldX(clientX, clientY);
+    if (worldX === null) return;
 
-    const nearest = engine.getNearestBay(gameX);
+    const nearest = engine.getNearestBay(worldX);
     if (nearest) {
       engine.cart.targetX = nearest.center;
     }
   });
 
-  // 7. Orientation Warning Dismissal
+  // 6. Portrait Rotate Warning Dismissal
   const btnRotateDismiss = document.getElementById('btn-rotate-dismiss');
   if (btnRotateDismiss) {
     btnRotateDismiss.addEventListener('click', () => {
       document.body.classList.add('dismiss-rotate');
     });
   }
-
   if (window.matchMedia) {
     window.matchMedia('(orientation: landscape)').addEventListener('change', (e) => {
       if (e.matches) {
@@ -205,27 +208,34 @@ window.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  // 8. Mobile Touch Controls Binding & Top Bar Toggle
+  // 7. Mobile Touch Controls & Top Bar Toggle
   const touchControls = document.getElementById('touch-controls');
   const quickTouchBtn = document.getElementById('quick-touch-btn');
 
-  // Auto-enable touch controls on touch/coarse devices
+  const setTouchVisible = (show) => {
+    if (!touchControls) return;
+    touchControls.classList.toggle('visible', show);
+    document.body.classList.toggle('touch-visible', show);
+  };
+
   const isTouchDevice = (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) || ('ontouchstart' in window);
-  if (isTouchDevice && touchControls) {
-    touchControls.classList.add('visible');
+  if (isTouchDevice) {
+    setTouchVisible(true);
   }
 
   if (quickTouchBtn && touchControls) {
     quickTouchBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      touchControls.classList.toggle('visible');
+      const willShow = !touchControls.classList.contains('visible');
+      setTouchVisible(willShow);
     });
   }
 
-  const touchRefs = setupTouchControls(engine, ui, inputState);
+  const touchRefs = setupTouchControls(engine, inputState);
 
-  // 9. Main requestAnimationFrame Game Loop
+  // 8. 60 FPS Main Simulation & WebGL Render Loop
   let lastTime = performance.now();
+  let idleRenderTimer = 0.25;
 
   function gameLoop(currentTime) {
     const rawDt = currentTime ? (currentTime - lastTime) / 1000 : 0.016;
@@ -234,10 +244,9 @@ window.addEventListener('DOMContentLoaded', async () => {
       ? Math.min(rawDt, 0.05)
       : 0.016;
 
-    // Simulation update with clamped dt
     engine.update(clampedDt, inputState);
+    ui.updateLiveHud(engine);
 
-    // Dynamic Touch UI updates: Twin-Bed swap button & Jam fix wrench pulse
     if (touchRefs.btnSwap) {
       touchRefs.btnSwap.style.display = engine.cart.twinBed ? '' : 'none';
     }
@@ -245,25 +254,36 @@ window.addEventListener('DOMContentLoaded', async () => {
       touchRefs.btnJam.classList.toggle('pulse-jam', engine.isAtJammedFlexo());
     }
 
-    // Canvas render
-    renderer.render(engine, clampedDt);
+    const isActivelyPlaying = engine.isShiftRunning && !engine.isPaused;
+    if (isActivelyPlaying || needsImmediateRender) {
+      needsImmediateRender = false;
+      idleRenderTimer = 0;
+      scene.render(engine, clampedDt);
+    } else {
+      // Throttle background WebGL renders behind Title / Summary / Pause modals to save battery & GPU
+      idleRenderTimer += clampedDt;
+      if (idleRenderTimer >= 0.25) {
+        idleRenderTimer = 0;
+        scene.render(engine, clampedDt);
+      }
+    }
 
     requestAnimationFrame(gameLoop);
   }
 
   requestAnimationFrame(gameLoop);
 
-  // Expose Debug Handle for verification & live inspection
+  // Debug handle for live testing & inspection
   window.GAME_DEBUG = {
     engine,
-    renderer,
+    scene,
     ui,
     Audio,
     CONFIG
   };
 });
 
-function setupTouchControls(engine, ui, inputState) {
+function setupTouchControls(engine, inputState) {
   const btnLeft = document.getElementById('btn-left');
   const btnRight = document.getElementById('btn-right');
   const btnFeed = document.getElementById('btn-feed');
