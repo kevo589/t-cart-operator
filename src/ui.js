@@ -10,12 +10,15 @@ export class UIManager {
     this.callbacks = callbacks || {};
 
     this.previousScreenBeforeShop = 'title';
+    this.previousScreenBeforeRecords = 'title';
     this._hudCache = {};
 
     this.cacheDomElements();
     this.bindEvents();
     this.syncSoundLabels();
     this.syncGraphicsLabels();
+    this.syncCameraLabels();
+    this.syncModeLabels();
     this.updateSaveStatus();
   }
 
@@ -24,12 +27,15 @@ export class UIManager {
     this.modalSummary = document.getElementById('modal-summary');
     this.modalShop = document.getElementById('modal-shop');
     this.modalPause = document.getElementById('modal-pause');
+    this.modalRecords = document.getElementById('modal-records');
 
     this.btnStartGame = document.getElementById('btn-start-game');
     this.btnContinueGame = document.getElementById('btn-continue-game');
     this.btnOpenShopTitle = document.getElementById('btn-open-shop-title');
+    this.btnOpenRecordsTitle = document.getElementById('btn-open-records');
     this.btnResetSave = document.getElementById('btn-reset-save');
     this.btnTitleGfx = document.getElementById('btn-title-gfx');
+    this.btnTitleMode = document.getElementById('btn-title-mode');
     this.saveStatusText = document.getElementById('save-status');
 
     this.summaryShiftTitle = document.getElementById('summary-shift-title');
@@ -38,11 +44,13 @@ export class UIManager {
     this.statJobBonuses = document.getElementById('stat-job-bonuses');
     this.statRushCompleted = document.getElementById('stat-rush-completed');
     this.statRushBonuses = document.getElementById('stat-rush-bonuses');
+    this.statCampaignBonuses = document.getElementById('stat-campaign-bonuses');
     this.statBalerBonuses = document.getElementById('stat-baler-bonuses');
     this.statDowntimePen = document.getElementById('stat-downtime-pen');
     this.statBacklogPen = document.getElementById('stat-backlog-pen');
     this.statNetEarnings = document.getElementById('stat-net-earnings');
     this.statTotalBank = document.getElementById('stat-total-bank');
+    this.summaryNewBadges = document.getElementById('summary-new-badges');
 
     this.oeeGradeBadge = document.getElementById('oee-grade-badge');
     this.statOeeOverall = document.getElementById('stat-oee-overall');
@@ -55,6 +63,7 @@ export class UIManager {
     this.barOeeQual = document.getElementById('bar-oee-qual');
     this.oeeBonusBanner = document.getElementById('oee-bonus-banner');
 
+    this.btnOpenRecordsSummary = document.getElementById('btn-open-records-summary');
     this.btnOpenShopSummary = document.getElementById('btn-open-shop-summary');
     this.btnNextShift = document.getElementById('btn-next-shift');
 
@@ -62,12 +71,17 @@ export class UIManager {
     this.shopCatalog = document.getElementById('shop-catalog');
     this.btnCloseShop = document.getElementById('btn-close-shop');
 
+    this.recordsStatsGrid = document.getElementById('records-stats-grid');
+    this.recordsBadgesGrid = document.getElementById('records-badges-grid');
+    this.btnCloseRecords = document.getElementById('btn-close-records');
+
     this.btnResumeGame = document.getElementById('btn-resume-game');
     this.btnPauseShop = document.getElementById('btn-pause-shop');
     this.btnPauseGfx = document.getElementById('btn-pause-gfx');
     this.btnToggleSound = document.getElementById('btn-toggle-sound');
     this.btnQuitTitle = document.getElementById('btn-quit-title');
 
+    this.quickCamBtn = document.getElementById('quick-cam-btn');
     this.quickGfxBtn = document.getElementById('quick-gfx-btn');
     this.quickMuteBtn = document.getElementById('quick-mute-btn');
     this.quickPauseBtn = document.getElementById('quick-pause-btn');
@@ -79,6 +93,7 @@ export class UIManager {
     this.hudOee = document.getElementById('hud-oee');
     this.hudBacklogSlots = document.getElementById('hud-backlog-slots');
     this.hudWipStock = document.getElementById('hud-wip-stock');
+    this.campaignPill = document.getElementById('campaign-pill');
 
     this.eventBanner = document.getElementById('event-banner');
     this.eventBannerTitle = document.getElementById('event-banner-title');
@@ -108,6 +123,7 @@ export class UIManager {
         this.btnStartGame.textContent = 'START NEW SHIFT';
         clearTimeout(this._confirmNewShiftTimer);
         this.engine.resetSaveData();
+        this.syncModeLabels();
       }
 
       this.hideAllModals();
@@ -146,6 +162,7 @@ export class UIManager {
       this.btnResetSave.textContent = 'RESET DATA';
       clearTimeout(this._confirmResetTimer);
       this.engine.resetSaveData();
+      this.syncModeLabels();
       this.updateSaveStatus();
     });
 
@@ -211,6 +228,45 @@ export class UIManager {
     if (this.btnTitleGfx) this.btnTitleGfx.addEventListener('click', toggleGfx);
     if (this.btnPauseGfx) this.btnPauseGfx.addEventListener('click', toggleGfx);
 
+    if (this.quickCamBtn) {
+      this.quickCamBtn.addEventListener('click', () => {
+        if (!this.scene) return;
+        const nextCam = this.scene.camMode === 'wide' ? 'follow' : 'wide';
+        this.scene.setCameraMode(nextCam);
+        this.syncCameraLabels();
+      });
+    }
+
+    if (this.btnTitleMode) {
+      this.btnTitleMode.addEventListener('click', () => {
+        this.engine.setPeakMode(!this.engine.isPeakMode);
+        this.syncModeLabels();
+      });
+    }
+
+    if (this.btnOpenRecordsTitle) {
+      this.btnOpenRecordsTitle.addEventListener('click', () => {
+        this.previousScreenBeforeRecords = 'title';
+        this.openRecords();
+      });
+    }
+    if (this.btnOpenRecordsSummary) {
+      this.btnOpenRecordsSummary.addEventListener('click', () => {
+        this.previousScreenBeforeRecords = 'summary';
+        this.openRecords();
+      });
+    }
+    if (this.btnCloseRecords) {
+      this.btnCloseRecords.addEventListener('click', () => {
+        if (this.modalRecords) this.modalRecords.classList.remove('active');
+        if (this.previousScreenBeforeRecords === 'summary') {
+          this.modalSummary.classList.add('active');
+        } else {
+          this.modalTitle.classList.add('active');
+        }
+      });
+    }
+
     this.quickMuteBtn.addEventListener('click', () => {
       this.handleToggleMute();
     });
@@ -236,6 +292,21 @@ export class UIManager {
     if (this.btnPauseGfx) {
       this.btnPauseGfx.textContent = `GRAPHICS: ${isHigh ? 'HIGH' : 'PERF'}`;
     }
+  }
+
+  syncCameraLabels() {
+    if (!this.scene || !this.quickCamBtn) return;
+    const isFollow = this.scene.camMode === 'follow';
+    this.quickCamBtn.textContent = isFollow ? 'ZOOM' : 'WIDE';
+    this.quickCamBtn.title = `Camera Mode: ${isFollow ? 'FOLLOW CART' : 'FULL PLANT WIDE'} (Pinch/Wheel to zoom)`;
+    this.quickCamBtn.classList.toggle('cam-follow', isFollow);
+  }
+
+  syncModeLabels() {
+    if (!this.btnTitleMode) return;
+    const isPeak = !!this.engine.isPeakMode;
+    this.btnTitleMode.textContent = isPeak ? 'MODE: PEAK (+35%)' : 'MODE: STANDARD';
+    this.btnTitleMode.classList.toggle('is-peak', isPeak);
   }
 
   syncSoundLabels() {
@@ -266,6 +337,7 @@ export class UIManager {
     this.modalSummary.classList.remove('active');
     this.modalShop.classList.remove('active');
     this.modalPause.classList.remove('active');
+    if (this.modalRecords) this.modalRecords.classList.remove('active');
   }
 
   updateLiveHud(engine) {
@@ -335,6 +407,28 @@ export class UIManager {
       }
     }
 
+    // Live Plant Split-Order Campaign Pill
+    if (this.campaignPill) {
+      const camp = engine.campaign;
+      if (camp && camp.active) {
+        const key = `A:${camp.label}:${camp.progress}:${camp.targetBoxes}`;
+        if (this._hudCache.campKey !== key) {
+          this._hudCache.campKey = key;
+          this.campaignPill.className = 'campaign-pill';
+          this.campaignPill.textContent = `📦 CAMPAIGN ${camp.label}: ${camp.progress}/${camp.targetBoxes} boxes (+$${camp.bonus})`;
+        }
+      } else if (camp && camp.completed) {
+        if (this._hudCache.campKey !== 'DONE') {
+          this._hudCache.campKey = 'DONE';
+          this.campaignPill.className = 'campaign-pill is-done';
+          this.campaignPill.textContent = `✓ CAMPAIGN COMPLETE (+$${camp.bonus})`;
+        }
+      } else if (this._hudCache.campKey !== 'NONE') {
+        this._hudCache.campKey = 'NONE';
+        this.campaignPill.className = 'campaign-pill hidden';
+      }
+    }
+
     // Active Hot Rush OR Event Banner
     const rush = engine.hotRush;
     const ev = engine.activeEvent;
@@ -389,13 +483,15 @@ export class UIManager {
     } else if (bayId >= 1 && bayId <= 6) {
       const flexo = engine.flexos[bayId - 1];
       if (flexo && flexo.isUnlocked && flexo.state === 'JAMMED') {
-        const rem = Math.max(0, CONFIG.CART.JAM_FIX_HOLD_TIME - engine.cart.jamFixTimer).toFixed(1);
+        const holdReq = engine.jamFixHoldTime || CONFIG.CART.JAM_FIX_HOLD_TIME;
+        const rem = Math.max(0, holdReq - engine.cart.jamFixTimer).toFixed(1);
         prompt = `⚠️ LINE ${flexo.id} JAMMED! HOLD [E] TO CLEAR JAM (${rem}s)`;
       } else {
         prompt = `[W] Feed Line ${bayId}  [S] Store WIP  [SPACE] Pull WIP`;
       }
     } else if (bayId === 7) {
-      prompt = '[W / S / SPACE] Dump Stack to Scrap Baler (+$15 if Warped)';
+      const catchAmt = engine.balerCatchBonus || CONFIG.CORRUGATOR.WARPED_BALER_BONUS;
+      prompt = `[W / S / SPACE] Dump Stack to Scrap Baler (+$${catchAmt} if Warped)`;
     }
 
     if (this._hudCache.prompt !== prompt) {
@@ -429,6 +525,9 @@ export class UIManager {
       this.statRushCompleted.textContent = String(stats.rushOrdersCompleted || 0);
     }
     this.statRushBonuses.textContent = `+$${stats.rushBonuses.toFixed(2)}`;
+    if (this.statCampaignBonuses) {
+      this.statCampaignBonuses.textContent = `+$${(stats.campaignBonuses || 0).toFixed(2)}`;
+    }
     this.statBalerBonuses.textContent = `+$${stats.balerBonuses.toFixed(2)}`;
 
     const totalDownPen = (stats.downtimePenalty || 0) + (stats.rushMissedPenalty || 0);
@@ -463,6 +562,7 @@ export class UIManager {
     this.statOeeQual.textContent = `${qualPct}%`;
     this.barOeeQual.style.width = `${qualPct}%`;
 
+    const oeeBonusAmt = this.engine.isPeakMode ? CONFIG.PEAK_MODE.OEE_BONUS : CONFIG.OEE.BENCHMARK_BONUS;
     if (oee.bonusAwarded > 0) {
       this.oeeBonusBanner.style.display = 'block';
       this.oeeBonusBanner.style.background = 'rgba(21, 128, 61, 0.25)';
@@ -474,10 +574,69 @@ export class UIManager {
       this.oeeBonusBanner.style.background = 'rgba(180, 83, 9, 0.25)';
       this.oeeBonusBanner.style.borderColor = '#f59e0b';
       this.oeeBonusBanner.style.color = '#fef3c7';
-      this.oeeBonusBanner.innerHTML = `⚠️ OEE TARGET MISSED (&lt;80%): <em>Reach 80% OEE for +$${CONFIG.OEE.BENCHMARK_BONUS} bonus.</em>`;
+      this.oeeBonusBanner.innerHTML = `⚠️ OEE TARGET MISSED (&lt;80%): <em>Reach 80% OEE for +$${oeeBonusAmt} bonus.</em>`;
+    }
+
+    if (this.summaryNewBadges) {
+      if (stats.newBadges && stats.newBadges.length > 0) {
+        const names = stats.newBadges
+          .map(id => CONFIG.BADGES.find(b => b.id === id))
+          .filter(Boolean)
+          .map(b => `${b.icon} ${b.name}`)
+          .join(' • ');
+        this.summaryNewBadges.style.display = 'block';
+        this.summaryNewBadges.innerHTML = `🎖️ NEW BADGE UNLOCKED: <strong>${names}</strong>`;
+      } else {
+        this.summaryNewBadges.style.display = 'none';
+      }
     }
 
     this.btnNextShift.textContent = `START SHIFT ${this.engine.shiftNumber + 1} ➔`;
+  }
+
+  openRecords() {
+    this.hideAllModals();
+    if (this.modalRecords) {
+      this.modalRecords.classList.add('active');
+      this.refreshRecordsUI();
+    }
+  }
+
+  refreshRecordsUI() {
+    if (!this.recordsStatsGrid || !this.recordsBadgesGrid) return;
+    const data = this.engine.saveData || {};
+    const c = data.career || this.engine.getDefaultCareerData();
+    const statItems = [
+      { label: 'Shifts Completed', val: c.shiftsCompleted || 0 },
+      { label: 'Lifetime Boxes', val: Math.round(data.careerBoxes || 0).toLocaleString() },
+      { label: 'Best OEE Score', val: c.bestOee > 0 ? `${Math.round(c.bestOee * 100)}% (${c.bestOeeGrade})` : '—' },
+      { label: 'Best Shift Net', val: `$${(c.bestShiftEarnings || 0).toFixed(2)}` },
+      { label: 'Hot Rushes Crushed', val: c.rushesCrushed || 0 },
+      { label: 'Campaigns Won', val: c.campaignsWon || 0 },
+      { label: 'Trailers & Bales', val: `${c.trailersDispatched || 0} / ${c.balesDispatched || 0}` },
+      { label: 'Peak Season Shifts', val: c.peakShiftsWon || 0 }
+    ];
+    this.recordsStatsGrid.innerHTML = statItems.map(s => `
+      <div class="record-stat-box">
+        <span>${s.label}</span>
+        <strong class="tabular">${s.val}</strong>
+      </div>
+    `).join('');
+
+    const unlockedSet = new Set(c.unlockedBadges || []);
+    this.recordsBadgesGrid.innerHTML = CONFIG.BADGES.map(b => {
+      const unlocked = unlockedSet.has(b.id);
+      return `
+        <div class="badge-card ${unlocked ? 'unlocked' : 'locked'}">
+          <div class="badge-icon">${b.icon}</div>
+          <div class="badge-info">
+            <div class="badge-name">${b.name}</div>
+            <div class="badge-desc">${b.desc}</div>
+          </div>
+          <span class="badge-tag">${unlocked ? 'UNLOCKED' : 'LOCKED'}</span>
+        </div>
+      `;
+    }).join('');
   }
 
   openShop() {

@@ -1233,6 +1233,182 @@ body.touch-visible #scada-bottom-ticker {
   }
 }
 
+.grade-pill.is-front {
+  box-shadow: 0 0 0 1.5px #fde047;
+  transform: scale(1.06);
+}
+
+.wip-cap {
+  font-size: 9px;
+  color: var(--text-dim);
+  margin-left: 2px;
+}
+
+.campaign-pill {
+  position: absolute;
+  top: calc(48px + env(safe-area-inset-top, 0px));
+  right: calc(12px + env(safe-area-inset-right, 0px));
+  background: rgba(14, 24, 38, 0.9);
+  border: 1px solid rgba(56, 189, 248, 0.75);
+  color: #e0f2fe;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  padding: 4px 10px;
+  border-radius: 5px;
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.45);
+  z-index: 22;
+  pointer-events: none;
+}
+
+.campaign-pill.is-done {
+  border-color: #4ade80;
+  color: #dcfce7;
+  background: rgba(20, 83, 45, 0.88);
+}
+
+.campaign-pill.hidden {
+  display: none;
+}
+
+.quick-btn.cam-follow {
+  border-color: #38bdf8;
+  color: #38bdf8;
+}
+
+.title-toggles {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+#btn-title-mode.is-peak {
+  background: #b45309;
+  border-color: #facc15;
+  color: #fef08a;
+}
+
+.text-blue { color: #38bdf8; }
+
+.new-badges-banner {
+  margin-top: 7px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid #facc15;
+  background: rgba(180, 83, 9, 0.28);
+  color: #fef08a;
+  font-size: 11px;
+  text-align: center;
+}
+
+/* Career Records & Badges Modal */
+.records-panel {
+  width: min(760px, 94vw);
+}
+
+.records-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.record-stat-box {
+  background: var(--scada-card);
+  border: 1px solid var(--scada-border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.record-stat-box span {
+  font-size: 10px;
+  color: var(--text-dim);
+  text-transform: uppercase;
+}
+
+.record-stat-box strong {
+  font-size: 15px;
+  color: #fde047;
+}
+
+.records-section-title {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--safety-yellow);
+  margin-bottom: 8px;
+  letter-spacing: 0.6px;
+}
+
+.badges-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.badge-card {
+  background: var(--scada-card);
+  border: 1px solid rgba(74, 222, 128, 0.55);
+  border-radius: 6px;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.badge-card.locked {
+  opacity: 0.45;
+  border-color: var(--scada-border);
+}
+
+.badge-icon {
+  font-size: 22px;
+  flex-shrink: 0;
+}
+
+.badge-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.badge-name {
+  font-size: 12px;
+  font-weight: 800;
+  color: #fff;
+}
+
+.badge-desc {
+  font-size: 10px;
+  color: var(--text-dim);
+}
+
+.badge-tag {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 800;
+  padding: 2px 5px;
+  border-radius: 3px;
+  background: rgba(21, 128, 61, 0.35);
+  color: #4ade80;
+}
+
+.badge-card.locked .badge-tag {
+  background: rgba(51, 65, 85, 0.5);
+  color: #94a3b8;
+}
+
+@media (max-width: 680px) {
+  .records-stats-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .badges-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 520px) {
   #scada-top-hud {
     padding-left: 6px;

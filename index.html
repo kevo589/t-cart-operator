@@ -60,12 +60,16 @@
         </div>
 
         <div id="top-quick-bar">
+          <button id="quick-cam-btn" class="quick-btn" title="Camera View: WIDE">WIDE</button>
           <button id="quick-gfx-btn" class="quick-btn" title="Graphics Quality: HIGH">HD</button>
           <button id="quick-touch-btn" class="quick-btn" title="Toggle Touch Controls">🎮</button>
           <button id="quick-mute-btn" class="quick-btn" title="Toggle Sound [M]">🔊</button>
           <button id="quick-pause-btn" class="quick-btn" title="Pause Shift [P / Esc]">⏸</button>
         </div>
       </header>
+
+      <!-- Live Plant Split-Order Campaign Pill -->
+      <div id="campaign-pill" class="campaign-pill hidden"></div>
 
       <!-- Bottom Contextual Ticker & Active Event Banner -->
       <footer id="scada-bottom-ticker">
@@ -139,13 +143,17 @@
           </div>
           <div class="title-meta-row">
             <div id="save-status" class="save-status-text">Welcome Operator. Ready to start Shift 1.</div>
-            <button id="btn-title-gfx" class="scada-btn secondary-btn small-btn">GRAPHICS: HIGH</button>
+            <div class="title-toggles">
+              <button id="btn-title-mode" class="scada-btn secondary-btn small-btn" title="Toggle Standard vs High-Speed Peak Season Shift">MODE: STANDARD</button>
+              <button id="btn-title-gfx" class="scada-btn secondary-btn small-btn">GRAPHICS: HIGH</button>
+            </div>
           </div>
         </div>
         <div class="modal-footer title-buttons">
           <button id="btn-start-game" class="scada-btn primary-btn">START NEW SHIFT</button>
           <button id="btn-continue-game" class="scada-btn secondary-btn" style="display:none;">CONTINUE SHIFT</button>
           <button id="btn-open-shop-title" class="scada-btn accent-btn">UPGRADE SHOP</button>
+          <button id="btn-open-records" class="scada-btn secondary-btn">RECORDS & BADGES</button>
           <button id="btn-reset-save" class="scada-btn danger-btn">RESET DATA</button>
         </div>
         <div class="hazard-stripe bottom"></div>
@@ -166,10 +174,11 @@
               <h3>FINANCIAL LEDGER</h3>
               <div class="ledger-row"><span>Boxes Shipped:</span><strong id="stat-boxes-shipped" class="tabular">0</strong></div>
               <div class="ledger-row"><span>Gross Box Revenue:</span><strong id="stat-gross-rev" class="text-green tabular">+$0.00</strong></div>
-              <div class="ledger-row"><span>Job Completion Bonuses:</span><strong id="stat-job-bonuses" class="text-green tabular">+$0.00</strong></div>
+              <div class="ledger-row"><span>Job & Trailer Bonuses:</span><strong id="stat-job-bonuses" class="text-green tabular">+$0.00</strong></div>
               <div class="ledger-row"><span>Rush Orders Completed:</span><strong id="stat-rush-completed" class="text-gold tabular">0</strong></div>
               <div class="ledger-row"><span>Rush Fulfillment Bonuses:</span><strong id="stat-rush-bonuses" class="text-green tabular">+$0.00</strong></div>
-              <div class="ledger-row"><span>QC Warped Baler Rewards:</span><strong id="stat-baler-bonuses" class="text-green tabular">+$0.00</strong></div>
+              <div class="ledger-row"><span>Plant Campaign Bonuses:</span><strong id="stat-campaign-bonuses" class="text-blue tabular">+$0.00</strong></div>
+              <div class="ledger-row"><span>QC Baler & Bale Rewards:</span><strong id="stat-baler-bonuses" class="text-green tabular">+$0.00</strong></div>
               <div class="ledger-row divider"></div>
               <div class="ledger-row"><span>Downtime & Rush Penalties:</span><strong id="stat-downtime-pen" class="text-red tabular">-$0.00</strong></div>
               <div class="ledger-row"><span>Corrugator Backlog Penalties:</span><strong id="stat-backlog-pen" class="text-red tabular">-$0.00</strong></div>
@@ -204,10 +213,12 @@
               <div id="oee-bonus-banner" class="bonus-banner">
                 🏆 OEE TARGET REACHED (≥80%): <strong>+$200 CASH BONUS AWARDED!</strong>
               </div>
+              <div id="summary-new-badges" class="new-badges-banner" style="display:none;"></div>
             </div>
           </div>
         </div>
         <div class="modal-footer summary-buttons">
+          <button id="btn-open-records-summary" class="scada-btn secondary-btn">RECORDS</button>
           <button id="btn-open-shop-summary" class="scada-btn accent-btn">UPGRADE SHOP</button>
           <button id="btn-next-shift" class="scada-btn primary-btn">START SHIFT 2 ➔</button>
         </div>
@@ -253,6 +264,26 @@
           <button id="btn-pause-gfx" class="scada-btn secondary-btn btn-block">GRAPHICS: HIGH</button>
           <button id="btn-toggle-sound" class="scada-btn secondary-btn btn-block">SOUND: ON [M]</button>
           <button id="btn-quit-title" class="scada-btn danger-btn btn-block">QUIT TO TITLE</button>
+        </div>
+        <div class="hazard-stripe bottom"></div>
+      </div>
+    </div>
+
+    <!-- MODAL: Career Records & Plant Badges -->
+    <div id="modal-records" class="modal-overlay">
+      <div class="modal-card industrial-panel records-panel">
+        <div class="hazard-stripe top"></div>
+        <div class="modal-header">
+          <h2>CAREER PLANT RECORDS & BADGES</h2>
+          <p class="subtitle">LIFETIME PRODUCTION METRICS & OPERATOR MILESTONES</p>
+        </div>
+        <div class="modal-body records-body">
+          <div id="records-stats-grid" class="records-stats-grid"></div>
+          <h3 class="records-section-title">OPERATOR ACHIEVEMENT BADGES</h3>
+          <div id="records-badges-grid" class="badges-grid"></div>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-close-records" class="scada-btn primary-btn">CLOSE</button>
         </div>
         <div class="hazard-stripe bottom"></div>
       </div>

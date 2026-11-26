@@ -17,6 +17,17 @@ export class FactoryScene {
       if (saved === 'perf' || saved === 'high') this.qualityMode = saved;
     } catch (e) {}
 
+    this.camMode = 'wide';
+    try {
+      const savedCam = localStorage.getItem('tcart_operator_cam');
+      if (savedCam === 'follow' || savedCam === 'wide') {
+        this.camMode = savedCam;
+      } else if (window.innerWidth <= 900 || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches)) {
+        this.camMode = 'follow';
+      }
+    } catch (e) {}
+    this.camZoom = 1.0;
+
     this.animTime = 0;
     this.wheelAngle = 0;
     this.rollerAngle = 0;
@@ -505,6 +516,54 @@ export class FactoryScene {
       shipGroup.add(bundledBoxes);
       g.add(shipGroup);
 
+      // North Dock Frame + Parked Semi-Trailer Loading Bay (z = -3.8..-5.0 local = -8.0..-9.2 world)
+      const dockSeal = new THREE.Mesh(new THREE.BoxGeometry(3.2, 2.8, 0.25), this.mat.steelDark);
+      dockSeal.position.set(0, 1.4, -4.95);
+      g.add(dockSeal);
+
+      [-1.5, 1.5].forEach((ox) => {
+        const bumper = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.55, 0.35), this.mat.safetyYellow);
+        bumper.position.set(ox, 0.35, -4.75);
+        g.add(bumper);
+      });
+
+      const trailerGroup = new THREE.Group();
+      trailerGroup.position.set(0, 0, -4.35);
+
+      const trailerFloor = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.16, 1.8), this.mat.steelMid);
+      trailerFloor.position.set(0, 0.12, 0);
+      trailerFloor.receiveShadow = true;
+      trailerGroup.add(trailerFloor);
+
+      [-1.34, 1.34].forEach((ox) => {
+        const wall = new THREE.Mesh(new THREE.BoxGeometry(0.1, 2.1, 1.85), this.mat.chrome);
+        wall.position.set(ox, 1.15, 0);
+        wall.castShadow = true;
+        trailerGroup.add(wall);
+      });
+
+      const trailerRoof = new THREE.Mesh(new THREE.BoxGeometry(2.78, 0.1, 1.85), this.mat.chrome);
+      trailerRoof.position.set(0, 2.22, 0);
+      trailerGroup.add(trailerRoof);
+
+      const trailerPalletMeshes = [];
+      const slotOffsets = [
+        [-0.58, -0.38],
+        [0.58, -0.38],
+        [-0.58, 0.38],
+        [0.58, 0.38]
+      ];
+      slotOffsets.forEach(([px, pz]) => {
+        const mini = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.62, 0.64), this.textures.boardMaterials.K);
+        mini.position.set(px, 0.52, pz);
+        mini.castShadow = true;
+        mini.visible = false;
+        trailerGroup.add(mini);
+        trailerPalletMeshes.push(mini);
+      });
+
+      g.add(trailerGroup);
+
       // Emissive Andon Stack Light
       const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.7, 8), this.mat.steelDark);
       pole.position.set(1.45, 2.8, 0.5);
@@ -551,6 +610,8 @@ export class FactoryScene {
         hopperRingMat,
         shipGroup,
         bundledBoxes,
+        trailerGroup,
+        trailerPalletMeshes,
         andonMat,
         rushRing,
         rushRingMat,
@@ -1073,16 +1134,34 @@ export class FactoryScene {
     return { sx, sy, visible };
   }
 
-  screenPointToWorldX(clientX, clientY) {
+  setCameraMode(mode) {
+    this.camMode = mode === 'follow' ? 'follow' : 'wide';
+    try {
+      localStorage.setItem('tcart_operator_cam', this.camMode);
+    } catch (e) {}
+    return this.camMode;
+  }
+
+  adjustZoom(factor) {
+    this.camZoom = THREE.MathUtils.clamp(this.camZoom * factor, 0.65, 1.3);
+    return this.camZoom;
+  }
+
+  screenPointToWorld(clientX, clientY) {
     const rect = this.canvas.getBoundingClientRect();
     this._pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     this._pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
 
     this._raycaster.setFromCamera(this._pointerNdc, this.camera);
     if (this._raycaster.ray.intersectPlane(this._floorPlane, this._rayHit)) {
-      return this._rayHit.x;
+      return { x: this._rayHit.x, z: this._rayHit.z };
     }
     return null;
+  }
+
+  screenPointToWorldX(clientX, clientY) {
+    const hit = this.screenPointToWorld(clientX, clientY);
+    return hit ? hit.x : null;
   }
 
   // ------------------------------------------------------------------
@@ -1119,17 +1198,20 @@ export class FactoryScene {
   updateCamera(engine, dt) {
     const aspect = this.aspect || 16 / 9;
     const isWide = aspect >= 1.35;
+    const z = this.camZoom || 1.0;
 
-    if (isWide) {
+    if (this.camMode === 'wide' && isWide) {
       const targetCamX = THREE.MathUtils.clamp(engine.cart.x * 0.07, -1.5, 1.5);
       this.camX += (targetCamX - this.camX) * Math.min(1, dt * 5);
-      const distScale = Math.max(1.0, 1.778 / aspect);
+      const distScale = Math.max(1.0, 1.778 / aspect) * z;
       this.camera.position.set(this.camX, 29 * distScale, 49 * distScale);
       this.camera.lookAt(this.camX * 0.85, 0.4, 1.4);
     } else {
-      const targetCamX = THREE.MathUtils.clamp(engine.cart.x, -16, 16);
+      const targetCamX = THREE.MathUtils.clamp(engine.cart.x, -17, 17);
       this.camX += (targetCamX - this.camX) * Math.min(1, dt * 6);
-      this.camera.position.set(this.camX, 18.5, 31);
+      const baseH = isWide ? 19.5 : 18.5;
+      const baseZ = isWide ? 32.5 : 31.0;
+      this.camera.position.set(this.camX, baseH * z, baseZ * z);
       this.camera.lookAt(this.camX, 0.4, 1.2);
     }
   }
@@ -1250,6 +1332,7 @@ export class FactoryScene {
         view.hopperStack.visible = false;
         view.hopperRing.visible = false;
         view.shipGroup.visible = false;
+        view.trailerGroup.visible = false;
         view.rushRing.visible = false;
         view.andonMat.color.set('#334155');
         view.andonMat.emissive.set('#000000');
@@ -1261,9 +1344,22 @@ export class FactoryScene {
       view.body.material = this.mat.flexoTeal;
       view.lockBarrier.visible = false;
       view.shipGroup.visible = true;
+      view.trailerGroup.visible = true;
+
+      const shipMats = this.textures.boardMaterials[f.requiredGrade.code] || this.textures.boardMaterials.K;
+      const loadedCount = f.trailerPallets || 0;
+      view.trailerPalletMeshes.forEach((pm, pIdx) => {
+        pm.visible = f.trailerPulloutAnim === 0 && pIdx < loadedCount;
+        if (pm.visible && pm.material !== shipMats) pm.material = shipMats;
+      });
+      if (f.trailerPulloutAnim > 0) {
+        view.trailerGroup.position.z = -4.35 - Math.sin(f.trailerPulloutAnim * Math.PI) * 1.85;
+      } else {
+        view.trailerGroup.position.z = -4.35;
+      }
 
       if (engine.isShiftRunning && !engine.isPaused && (f.state === 'RUNNING' || f.state === 'LOW_HOPPER')) {
-        const spinMult = f.isRush ? 2.0 : 1.0;
+        const spinMult = (f.isRush ? 2.0 : 1.0) * (engine.flexoSpeedMult || 1.0) * (engine.isPeakMode ? CONFIG.PEAK_MODE.SPEED_MULT : 1.0);
         view.inkCyl1.rotation.x += dt * 7.5 * spinMult;
         view.inkCyl2.rotation.x -= dt * 7.5 * spinMult;
       }
@@ -1286,7 +1382,6 @@ export class FactoryScene {
       } else {
         view.shipGroup.position.z = -2.6;
       }
-      const shipMats = this.textures.boardMaterials[f.requiredGrade.code] || this.textures.boardMaterials.K;
       if (view.bundledBoxes.material !== shipMats) view.bundledBoxes.material = shipMats;
 
       // Andon Light State (Gold pulse on Active Rush!)
@@ -1348,7 +1443,8 @@ export class FactoryScene {
           stEl.className = 'hmi-status jam';
           stEl.textContent = 'JAM! [E]';
         } else if (stacksNeeded === 0) {
-          const baseRate = CONFIG.FLEXO.BOXES_PER_SEC_BASE * (1 + (engine.shiftNumber - 1) * 0.04);
+          const speedMult = (engine.flexoSpeedMult || 1.0) * (engine.isPeakMode ? CONFIG.PEAK_MODE.SPEED_MULT : 1.0);
+          const baseRate = CONFIG.FLEXO.BOXES_PER_SEC_BASE * (1 + (engine.shiftNumber - 1) * 0.04) * speedMult;
           const effectiveRate = baseRate * (f.isRush ? CONFIG.RUSH.SPEED_MULTIPLIER : 1);
           const estSecLeft = Math.max(1, Math.ceil(orderSheetsRemaining / effectiveRate));
           stEl.className = 'hmi-status done';
@@ -1385,8 +1481,9 @@ export class FactoryScene {
         } else if (f.state === 'JAMMED') {
           barTrack.style.display = 'block';
           barFill.className = 'hmi-bar-fill jam';
+          const holdReq = engine.jamFixHoldTime || CONFIG.CART.JAM_FIX_HOLD_TIME;
           const pct = engine.cart.activeBay === f.id
-            ? Math.min(100, Math.round((engine.cart.jamFixTimer / CONFIG.CART.JAM_FIX_HOLD_TIME) * 100))
+            ? Math.min(100, Math.round((engine.cart.jamFixTimer / holdReq) * 100))
             : 0;
           barFill.style.width = `${pct}%`;
         } else {
@@ -1474,18 +1571,18 @@ export class FactoryScene {
         const cap = lane.capacity;
         if (cnt === 0) {
           badge.className = 'hmi-wip-badge';
-          badge.innerHTML = `W${lane.id} • 0/${cap}`;
+          badge.textContent = `W${lane.id} • 0/${cap}`;
         } else {
           const firstCode = lane.stacks[0].isWarped ? '!' : lane.stacks[0].grade.code;
           const allSame = lane.stacks.every(st => (st.isWarped ? '!' : st.grade.code) === firstCode);
-          if (allSame && firstCode !== '!') {
-            badge.className = `hmi-wip-badge wip-organized`;
-            badge.innerHTML = `W${lane.id} • <span class="grade-pill grade-${firstCode}">${firstCode}</span> ×${cnt} (${cnt}/${cap})`;
-          } else {
-            badge.className = `hmi-wip-badge wip-mixed`;
-            const topPill = firstCode === '!' ? `<span class="grade-pill grade-warped">!</span>` : `<span class="grade-pill grade-${firstCode}">${firstCode}</span>`;
-            badge.innerHTML = `W${lane.id} • MIX (${cnt}/${cap}) TOP:${topPill}`;
-          }
+          const seqHtml = lane.stacks.slice(0, 6).map((st, sIdx) => {
+            const frontCls = sIdx === 0 ? ' is-front' : '';
+            if (st.isWarped) return `<span class="grade-pill grade-warped${frontCls}">!</span>`;
+            return `<span class="grade-pill grade-${st.grade.code}${frontCls}">${st.grade.code}</span>`;
+          }).join('');
+          const overflow = cnt > 6 ? `+${cnt - 6}` : '';
+          badge.className = `hmi-wip-badge ${(allSame && firstCode !== '!') ? 'wip-organized' : 'wip-mixed'}`;
+          badge.innerHTML = `W${lane.id} ${seqHtml}${overflow} <span class="wip-cap">(${cnt}/${cap})</span>`;
         }
         badge.style.transform = `translate3d(${Math.round(wp.sx)}px, ${Math.round(wp.sy)}px, 0) translate(-50%, -50%)`;
       } else {

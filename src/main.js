@@ -175,7 +175,7 @@ window.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // 5. Three.js 3D Raycast Tap-a-Bay Auto-Drive
+  // 5. Three.js 3D Raycast Tap-a-Bay Auto-Drive + Spatial Smart Action + Pinch/Wheel Zoom
   canvas.addEventListener('pointerdown', (e) => {
     Audio.initAudio();
     if (!engine.isShiftRunning || engine.isPaused) return;
@@ -184,14 +184,52 @@ window.addEventListener('DOMContentLoaded', () => {
     const clientY = e.clientY ?? (e.touches && e.touches[0] ? e.touches[0].clientY : null);
     if (clientX === null || clientY === null) return;
 
-    const worldX = scene.screenPointToWorldX(clientX, clientY);
-    if (worldX === null) return;
+    const hit = scene.screenPointToWorld(clientX, clientY);
+    if (!hit) return;
 
-    const nearest = engine.getNearestBay(worldX);
+    const nearest = engine.getNearestBay(hit.x);
     if (nearest) {
-      engine.cart.targetX = nearest.center;
+      const alreadyThere = Math.abs(engine.cart.x - nearest.center) <= CONFIG.MAGNETIC_SNAP_DISTANCE && Math.abs(engine.cart.vx) < 0.8;
+      if (alreadyThere) {
+        engine.cart.targetX = nearest.center;
+        engine.cart.pendingTapZ = null;
+        engine.handleSmartTapAction(nearest.id, hit.z);
+      } else {
+        engine.cart.targetX = nearest.center;
+        engine.cart.pendingTapZ = hit.z;
+      }
     }
   });
+
+  canvas.addEventListener('wheel', (e) => {
+    if (!engine.isShiftRunning || engine.isPaused) return;
+    e.preventDefault();
+    scene.adjustZoom(e.deltaY > 0 ? 1.07 : 0.93);
+  }, { passive: false });
+
+  let pinchStartDist = null;
+  canvas.addEventListener('touchstart', (e) => {
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchStartDist = Math.hypot(dx, dy);
+    }
+  }, { passive: true });
+  canvas.addEventListener('touchmove', (e) => {
+    if (e.touches.length === 2 && pinchStartDist) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const curDist = Math.hypot(dx, dy);
+      if (curDist > 20) {
+        const ratio = pinchStartDist / curDist;
+        scene.adjustZoom(ratio);
+        pinchStartDist = curDist;
+      }
+    }
+  }, { passive: true });
+  canvas.addEventListener('touchend', () => {
+    pinchStartDist = null;
+  }, { passive: true });
 
   // 6. Portrait Rotate Warning Dismissal
   const btnRotateDismiss = document.getElementById('btn-rotate-dismiss');

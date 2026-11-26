@@ -12,10 +12,14 @@ export class SimulationEngine {
 
   resetAll() {
     this.saveData = this.loadSaveData() || this.getDefaultSaveData();
+    if (!this.saveData.career) {
+      this.saveData.career = this.getDefaultCareerData();
+    }
 
     this.shiftNumber = this.saveData.shiftNumber || 1;
     this.cash = Math.max(0, this.saveData.cash || 0);
     this.upgrades = Object.assign(this.getDefaultUpgrades(), this.saveData.upgrades || {});
+    this.isPeakMode = !!this.saveData.isPeakMode;
 
     this.isShiftRunning = false;
     this.isPaused = false;
@@ -36,7 +40,10 @@ export class SimulationEngine {
       transferAnim: null,
       jamFixTimer: 0,
       wrenchAudioTimer: 0,
-      targetX: null
+      targetX: null,
+      pendingTapZ: null,
+      dockSyncTimer: 0,
+      dockSyncLastBay: -1
     };
 
     // Corrugator Stacker (Bay 0)
@@ -70,7 +77,8 @@ export class SimulationEngine {
 
     this.baler = {
       ramAnim: 0,
-      isCrushing: false
+      isCrushing: false,
+      baleProgress: 0
     };
 
     // Smart Cross-Bay Auto-Feeder AGV
@@ -89,6 +97,8 @@ export class SimulationEngine {
     this.rushSchedule = [];
     this.activeEvent = null;
     this.eventSchedule = [];
+    this.campaign = null;
+    this.campaignSchedule = null;
 
     this.shiftStats = this.createEmptyShiftStats();
 
@@ -107,11 +117,16 @@ export class SimulationEngine {
       jobBonuses: 0,
       rushOrdersCompleted: 0,
       rushBonuses: 0,
+      campaignBonuses: 0,
+      campaignsCompleted: 0,
+      trailersDispatched: 0,
+      balesDispatched: 0,
       balerBonuses: 0,
       downtimePenalty: 0,
       backlogPenalty: 0,
       rushMissedPenalty: 0,
       netEarnings: 0,
+      newBadges: [],
 
       totalLineActiveTime: 0,
       totalDowntime: 0,
@@ -131,13 +146,32 @@ export class SimulationEngine {
     };
   }
 
+  getDefaultCareerData() {
+    return {
+      shiftsCompleted: 0,
+      bestOee: 0,
+      bestOeeGrade: '-',
+      bestShiftEarnings: 0,
+      totalEarnings: 0,
+      rushesCrushed: 0,
+      campaignsWon: 0,
+      balesDispatched: 0,
+      trailersDispatched: 0,
+      sRankShifts: 0,
+      peakShiftsWon: 0,
+      unlockedBadges: []
+    };
+  }
+
   getDefaultSaveData() {
     return {
       version: 1,
       shiftNumber: 1,
       cash: 0,
       upgrades: this.getDefaultUpgrades(),
-      careerBoxes: 0
+      careerBoxes: 0,
+      isPeakMode: false,
+      career: this.getDefaultCareerData()
     };
   }
 
@@ -154,7 +188,10 @@ export class SimulationEngine {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return null;
       const data = JSON.parse(raw);
-      if (data && data.version === 1) return data;
+      if (data && data.version === 1) {
+        data.career = Object.assign(this.getDefaultCareerData(), data.career || {});
+        return data;
+      }
     } catch (e) {
       console.warn('Failed to load save data:', e);
     }
@@ -165,12 +202,15 @@ export class SimulationEngine {
     try {
       const savedShift = (this.saveData && this.saveData.shiftNumber) ? this.saveData.shiftNumber : this.shiftNumber;
       const targetShift = nextShiftNumber !== null ? nextShiftNumber : (this.isShiftRunning ? this.shiftNumber : savedShift);
+      const career = Object.assign(this.getDefaultCareerData(), (this.saveData && this.saveData.career) || {});
       const data = {
         version: 1,
         shiftNumber: targetShift,
         cash: Math.round(this.cash * 100) / 100,
         upgrades: this.upgrades,
-        careerBoxes: (this.saveData && typeof this.saveData.careerBoxes === 'number') ? this.saveData.careerBoxes : 0
+        careerBoxes: (this.saveData && typeof this.saveData.careerBoxes === 'number') ? this.saveData.careerBoxes : 0,
+        isPeakMode: !!this.isPeakMode,
+        career
       };
       this.saveData = data;
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
@@ -233,13 +273,28 @@ export class SimulationEngine {
     const platesLvl = this.upgrades.quick_plates || 0;
     this.changeoverDuration = Math.max(2.5, CONFIG.FLEXO.CHANGEOVER_TIME_BASE * (1 - platesLvl * 0.20));
 
+    // Phase 1 Flexo / Anti-Jam / Baler / Dock Sync upgrades
+    const flexoSpdLvl = this.upgrades.flexo_speed || 0;
+    this.flexoSpeedMult = 1 + flexoSpdLvl * 0.20;
+
+    const antiJamLvl = this.upgrades.anti_jam || 0;
+    this.jamFixHoldTime = antiJamLvl === 2 ? 0.4 : antiJamLvl === 1 ? 0.8 : CONFIG.CART.JAM_FIX_HOLD_TIME;
+    this.antiJamSaveChance = antiJamLvl === 2 ? 0.75 : antiJamLvl === 1 ? 0.40 : 0;
+
+    const balerLvl = this.upgrades.baler_compactor || 0;
+    this.balerCatchBonus = CONFIG.CORRUGATOR.WARPED_BALER_BONUS + balerLvl * CONFIG.BALER.WARPED_BONUS_STEP;
+    this.balerBalePayout = balerLvl * CONFIG.BALER.BALE_PAYOUT_PER_LEVEL;
+
+    this.dockAutoTransfer = (this.upgrades.dock_auto_transfer || 0) > 0;
+
     // Dynamic Corrugator Pacing + Corrugator Upgrades
     const corrSpeedLvl = this.upgrades.corr_speed || 0;
     const corrStackerLvl = this.upgrades.corr_stacker || 0;
     const corrSteamLvl = this.upgrades.corr_steam || 0;
     const corrSchedLvl = this.upgrades.corr_scheduler || 0;
+    const peakSpeed = this.isPeakMode ? CONFIG.PEAK_MODE.SPEED_MULT : 1.0;
 
-    this.corrugator.speedMult = 1 + corrSpeedLvl * 0.15;
+    this.corrugator.speedMult = (1 + corrSpeedLvl * 0.15) * peakSpeed;
     this.corrugator.warpReduction = [0, 0.30, 0.60, 0.85][Math.min(3, corrSteamLvl)] || 0;
     this.corrugator.creepBuffer = CONFIG.CORRUGATOR.CREEP_SPEED_BUFFER + (corrStackerLvl >= 2 ? 3.0 : corrStackerLvl >= 1 ? 1.5 : 0);
     this.corrugator.maxLineupSize = 3 + corrSchedLvl;
@@ -284,6 +339,8 @@ export class SimulationEngine {
         boxesFedInJob: 0,
         boxesShippedInPallet: 0,
         palletSlideAnim: 0,
+        trailerPallets: 0,
+        trailerPulloutAnim: 0,
         changeoverTimer: 0,
         graceTimer: 0,
         isRush: false,
@@ -496,6 +553,9 @@ export class SimulationEngine {
     this.cart.vx = 0;
     this.cart.ax = 0;
     this.cart.targetX = null;
+    this.cart.pendingTapZ = null;
+    this.cart.dockSyncTimer = 0;
+    this.cart.dockSyncLastBay = -1;
     this.cart.x = CONFIG.BAYS[0].center;
     this.cart.activeBay = 0;
     this.cart.dockedBay = 0;
@@ -523,6 +583,8 @@ export class SimulationEngine {
 
     this.hotRush = null;
     this.activeEvent = null;
+    this.campaign = null;
+    this.campaignSchedule = null;
 
     this.flexos.forEach(f => {
       if (f.isUnlocked) {
@@ -533,6 +595,8 @@ export class SimulationEngine {
         f.boxesFedInJob = 0;
         f.boxesShippedInPallet = 0;
         f.palletSlideAnim = 0;
+        f.trailerPallets = 0;
+        f.trailerPulloutAnim = 0;
         f.state = 'RUNNING';
         f.jammed = false;
         f.isRush = false;
@@ -552,23 +616,39 @@ export class SimulationEngine {
     this.particles = [];
     this.scheduleShiftEvents();
 
+    const modeBadge = this.isPeakMode ? ' [PEAK SEASON!]' : '';
     Audio.playShiftHorn();
-    this.addPopup(`SHIFT ${this.shiftNumber} STARTED!`, 0, 3.2, 0, '#facc15', 2.0);
+    this.addPopup(`SHIFT ${this.shiftNumber} STARTED!${modeBadge}`, 0, 3.2, 0, this.isPeakMode ? '#fb923c' : '#facc15', 2.0);
+  }
+
+  setPeakMode(enabled) {
+    this.isPeakMode = !!enabled;
+    this.applyUpgrades();
+    this.persistSaveData();
+    return this.isPeakMode;
   }
 
   scheduleShiftEvents() {
     this.rushSchedule = [];
     this.eventSchedule = [];
 
-    // Guaranteed Hot Rush schedule: 1 on Shifts 1-2 (~08:30-11:30), 2 non-overlapping on Shift 3+
-    if (this.shiftNumber < 3) {
-      const preTrigger = 56 + Math.random() * 48; // 56s..104s (+60s total rush = finishes before 180s)
+    // Guaranteed Hot Rush schedule: 1 on Shifts 1-2 (~08:30-11:30), 2 non-overlapping on Shift 3+ or Peak Mode
+    if (this.shiftNumber < 3 && !this.isPeakMode) {
+      const preTrigger = 56 + Math.random() * 48;
       this.rushSchedule.push({ triggerTime: preTrigger, fired: false });
     } else {
       const rush1 = 36 + Math.random() * 14;
       const rush2 = 104 + Math.random() * 14;
       this.rushSchedule.push({ triggerTime: rush1, fired: false });
       this.rushSchedule.push({ triggerTime: rush2, fired: false });
+    }
+
+    // Plant Split-Order Campaign (Shifts 2+ or Peak Mode)
+    if (this.shiftNumber >= CONFIG.CAMPAIGN.MIN_SHIFT || this.isPeakMode) {
+      const trig = CONFIG.CAMPAIGN.TRIGGER_TIME_MIN + Math.random() * (CONFIG.CAMPAIGN.TRIGGER_TIME_MAX - CONFIG.CAMPAIGN.TRIGGER_TIME_MIN);
+      this.campaignSchedule = { triggerTime: trig, fired: false };
+    } else {
+      this.campaignSchedule = null;
     }
 
     // Secondary operational events (never overlapping Hot Rush)
@@ -597,11 +677,13 @@ export class SimulationEngine {
 
     this.updateClock(dt);
     this.updateCartPhysics(dt, inputState);
+    this.updateDockSync(dt);
     this.updateCorrugator(dt);
     this.updateFlexos(dt);
     this.updateAutoFeeder(dt);
     this.updateBaler(dt);
     this.updateHotRush(dt);
+    this.updateCampaign(dt);
     this.updateRandomEvents(dt);
 
     const speedRatio = Math.abs(this.cart.vx) / (this.cart.maxSpeed || 14);
@@ -631,6 +713,7 @@ export class SimulationEngine {
 
     if (input.left || input.right) {
       this.cart.targetX = null;
+      this.cart.pendingTapZ = null;
     }
 
     let moveDir = 0;
@@ -654,6 +737,14 @@ export class SimulationEngine {
         this.cart.x = this.cart.targetX;
         this.cart.vx = 0;
         this.cart.targetX = null;
+        if (this.cart.pendingTapZ !== null) {
+          const tapZ = this.cart.pendingTapZ;
+          this.cart.pendingTapZ = null;
+          const arrivedBay = this.getNearestBay(this.cart.x);
+          if (arrivedBay) {
+            this.handleSmartTapAction(arrivedBay.id, tapZ);
+          }
+        }
       } else {
         const autoDir = Math.sign(diff);
         const maxSpd = this.cart.maxSpeed * speedMod;
@@ -749,7 +840,8 @@ export class SimulationEngine {
             );
           }
 
-          if (this.cart.jamFixTimer >= CONFIG.CART.JAM_FIX_HOLD_TIME) {
+          const holdRequired = this.jamFixHoldTime || CONFIG.CART.JAM_FIX_HOLD_TIME;
+          if (this.cart.jamFixTimer >= holdRequired) {
             flexo.state = flexo.hopperSheets > 0 ? 'RUNNING' : 'STARVED';
             flexo.jammed = false;
             this.cart.jamFixTimer = 0;
@@ -932,6 +1024,90 @@ export class SimulationEngine {
     }
   }
 
+  // Laser-Guided Dock Sync (auto-feeds matching Flexos & auto-dumps warped stacks when stopped cleanly)
+  updateDockSync(dt) {
+    if (!this.dockAutoTransfer) return;
+
+    const bayId = this.cart.dockedBay;
+    if (this.cart.transferAnim || bayId < 0 || Math.abs(this.cart.vx) >= 0.25) {
+      this.cart.dockSyncTimer = 0;
+      if (bayId < 0 || Math.abs(this.cart.vx) >= 0.4) {
+        this.cart.dockSyncLastBay = -1;
+      }
+      return;
+    }
+
+    if (this.cart.stacks.length === 0) {
+      this.cart.dockSyncTimer = 0;
+      return;
+    }
+
+    this.cart.dockSyncTimer += dt;
+    if (this.cart.dockSyncTimer < 0.25) return;
+
+    this.cart.dockSyncTimer = 0;
+    if (bayId >= 1 && bayId <= 6) {
+      const f = this.flexos[bayId - 1];
+      if (!f || !f.isUnlocked || f.state === 'CHANGEOVER') return;
+      const totalJobSheets = f.orderTotalStacks * f.requiredGrade.stackSheets;
+      const orderSheetsRemaining = Math.max(0, totalJobSheets - f.boxesFedInJob);
+      const hopperCapSheets = f.maxHopper * f.requiredGrade.stackSheets;
+      const hasMatch = this.cart.stacks.some(s => !s.isWarped && s.grade.code === f.requiredGrade.code);
+      if (hasMatch && f.hopperSheets < orderSheetsRemaining && f.hopperSheets < hopperCapSheets) {
+        this.feedToFlexo(bayId - 1);
+      }
+    } else if (bayId === 7 && this.cart.dockSyncLastBay !== 7) {
+      const activeIdx = (this.cart.twinBed && this.cart.stacks.length === 2) ? this.cart.activeBed : 0;
+      const stack = this.cart.stacks[activeIdx];
+      if (stack && stack.isWarped) {
+        this.cart.dockSyncLastBay = 7;
+        this.dumpToBaler();
+      }
+    }
+  }
+
+  // Plant Split-Order Campaigns (multi-line production goal)
+  updateCampaign(dt) {
+    if (!this.campaign && this.campaignSchedule && !this.campaignSchedule.fired && this.shiftTimer >= this.campaignSchedule.triggerTime) {
+      this.campaignSchedule.fired = true;
+      this.triggerCampaign();
+      return;
+    }
+
+    if (this.campaign && this.campaign.active) {
+      this.campaign.timer -= dt;
+      if (this.campaign.timer <= 0) {
+        this.campaign.active = false;
+        this.addPopup('CAMPAIGN EXPIRED', 0, 3.6, CONFIG.WORLD.SHIPPING_Z, '#94a3b8', 1.5);
+      }
+    }
+  }
+
+  triggerCampaign() {
+    const unlocked = this.flexos.filter(f => f.isUnlocked);
+    if (unlocked.length < 2) return;
+
+    const shuffled = [...unlocked].sort(() => Math.random() - 0.5);
+    const chosen = shuffled.slice(0, 2).sort((a, b) => a.id - b.id);
+    const targetPallets = unlocked.length >= 4 ? 4 : 3;
+    const payMult = this.isPeakMode ? CONFIG.PEAK_MODE.PAYOUT_MULT : 1.0;
+    const bonus = Math.round((CONFIG.CAMPAIGN.BONUS_BASE + Math.max(0, this.shiftNumber - 2) * 50) * payMult);
+
+    this.campaign = {
+      active: true,
+      completed: false,
+      lineIds: chosen.map(f => f.id),
+      label: `L${chosen[0].id} + L${chosen[1].id}`,
+      targetBoxes: targetPallets * CONFIG.FLEXO.BOXES_PER_PALLET,
+      progress: 0,
+      bonus,
+      timer: Math.max(45, (CONFIG.SHIFT_DURATION - 10) - this.shiftTimer)
+    };
+
+    Audio.playEventAlert();
+    this.addPopup(`📦 CAMPAIGN: ${this.campaign.label} +$${bonus}`, 0, 3.8, CONFIG.WORLD.SHIPPING_Z, '#38bdf8', 2.2);
+  }
+
   updateFlexos(dt) {
     this.flexos.forEach(f => {
       if (!f.isUnlocked) return;
@@ -942,6 +1118,11 @@ export class SimulationEngine {
       if (f.palletSlideAnim > 0) {
         f.palletSlideAnim += dt * 1.4;
         if (f.palletSlideAnim >= 1.0) f.palletSlideAnim = 0;
+      }
+
+      if (f.trailerPulloutAnim > 0) {
+        f.trailerPulloutAnim += dt * 0.85;
+        if (f.trailerPulloutAnim >= 1.0) f.trailerPulloutAnim = 0;
       }
 
       // Active Hot Rush Deadline Countdown
@@ -972,8 +1153,10 @@ export class SimulationEngine {
         return;
       }
 
-      // Note: theoreticalMaxBoxes stays at baseline 1x so 2x Rush speed rewards extra Performance OEE!
-      const baseDrainRate = CONFIG.FLEXO.BOXES_PER_SEC_BASE * (1 + (this.shiftNumber - 1) * 0.04);
+      // Note: theoreticalMaxBoxes scales with base machine speed so 2x Rush still boosts Performance OEE!
+      const speedUpgrade = this.flexoSpeedMult || 1.0;
+      const peakSpeed = this.isPeakMode ? CONFIG.PEAK_MODE.SPEED_MULT : 1.0;
+      const baseDrainRate = CONFIG.FLEXO.BOXES_PER_SEC_BASE * (1 + (this.shiftNumber - 1) * 0.04) * speedUpgrade * peakSpeed;
       this.shiftStats.theoreticalMaxBoxes += baseDrainRate * dt;
       const effectiveDrainRate = f.isRush ? baseDrainRate * CONFIG.RUSH.SPEED_MULTIPLIER : baseDrainRate;
 
@@ -1053,20 +1236,56 @@ export class SimulationEngine {
 
   shipPallet(flexo) {
     this.shiftStats.boxesShipped += CONFIG.FLEXO.BOXES_PER_PALLET;
-    const baseRev = CONFIG.FLEXO.BOXES_PER_PALLET * flexo.requiredGrade.boxValue;
+    const payMult = this.isPeakMode ? CONFIG.PEAK_MODE.PAYOUT_MULT : 1.0;
+    const baseRev = CONFIG.FLEXO.BOXES_PER_PALLET * flexo.requiredGrade.boxValue * payMult;
     const rushMultiplier = flexo.isRush ? 2 : 1;
-    const totalRev = baseRev * rushMultiplier;
+    const totalRev = Math.round(baseRev * rushMultiplier * 100) / 100;
 
     this.shiftStats.grossRevenue += totalRev;
     this.cash += totalRev;
 
     Audio.playCashChime();
     this.addPopup(`+$${totalRev.toFixed(0)} SHIP!`, flexo.center, 3.6, CONFIG.WORLD.SHIPPING_Z, '#fde047', 1.2);
+
+    // Semi-Trailer Dock Pallets & Full Trailer Dispatch
+    flexo.trailerPallets = (flexo.trailerPallets || 0) + 1;
+    if (flexo.trailerPallets >= CONFIG.TRAILER.PALLETS_PER_LOAD) {
+      flexo.trailerPallets = 0;
+      flexo.trailerPulloutAnim = 0.01;
+      const trailerBonus = Math.round(CONFIG.TRAILER.DISPATCH_BONUS * payMult);
+      this.cash += trailerBonus;
+      this.shiftStats.jobBonuses += trailerBonus;
+      this.shiftStats.trailersDispatched++;
+      this.addPopup(`TRAILER FULL! +$${trailerBonus}`, flexo.center, 4.2, CONFIG.WORLD.NORTH_WALL_Z + 1.0, '#38bdf8', 1.8);
+    }
+
+    // Plant Split-Order Campaign progress
+    if (this.campaign && this.campaign.active && this.campaign.lineIds.includes(flexo.id)) {
+      this.campaign.progress = Math.min(this.campaign.targetBoxes, this.campaign.progress + CONFIG.FLEXO.BOXES_PER_PALLET);
+      if (this.campaign.progress >= this.campaign.targetBoxes) {
+        this.campaign.active = false;
+        this.campaign.completed = true;
+        this.cash += this.campaign.bonus;
+        this.shiftStats.campaignBonuses += this.campaign.bonus;
+        this.shiftStats.campaignsCompleted++;
+        Audio.playCashChime();
+        this.campaign.lineIds.forEach((lid) => {
+          const lf = this.flexos[lid - 1];
+          if (lf) {
+            for (let k = 0; k < 8; k++) {
+              this.addParticle(lf.center + (Math.random() - 0.5) * 2, 2.8, CONFIG.WORLD.SHIPPING_Z, '#38bdf8', 0.16, 0.9, 'confetti');
+            }
+          }
+        });
+        this.addPopup(`CAMPAIGN WON! +$${this.campaign.bonus}`, 0, 4.1, CONFIG.WORLD.SHIPPING_Z, '#4ade80', 2.4);
+      }
+    }
   }
 
   completeFlexoOrder(flexo) {
+    const payMult = this.isPeakMode ? CONFIG.PEAK_MODE.PAYOUT_MULT : 1.0;
     if (flexo.isRush) {
-      const rushBonus = flexo.rushBonus || flexo.requiredGrade.rushBonus;
+      const rushBonus = Math.round((flexo.rushBonus || flexo.requiredGrade.rushBonus) * payMult);
       this.shiftStats.rushOrdersCompleted++;
       this.shiftStats.rushBonuses += rushBonus;
       this.cash += rushBonus;
@@ -1093,7 +1312,7 @@ export class SimulationEngine {
       this.addPopup(`RUSH CRUSHED! +$${rushBonus}`, flexo.center, 4.0, CONFIG.WORLD.FLEXO_Z, '#4ade80', 2.2);
       Audio.playCashChime();
     } else {
-      const bonus = flexo.requiredGrade.completionBonus;
+      const bonus = Math.round(flexo.requiredGrade.completionBonus * payMult);
       this.shiftStats.jobBonuses += bonus;
       this.cash += bonus;
       this.addPopup(`JOB DONE! +$${bonus}`, flexo.center, 3.8, CONFIG.WORLD.FLEXO_Z, '#4ade80', 1.6);
@@ -1224,6 +1443,13 @@ export class SimulationEngine {
         const running = this.flexos.filter(f => f.isUnlocked && !f.isRush && f.state !== 'JAMMED' && f.state !== 'CHANGEOVER');
         if (running.length > 0) {
           const target = running[Math.floor(Math.random() * running.length)];
+          if (this.antiJamSaveChance > 0 && Math.random() < this.antiJamSaveChance) {
+            this.addPopup(`SENSOR SAVED L${target.id} JAM!`, target.center, 3.5, CONFIG.WORLD.FLEXO_Z, '#4ade80', 1.6);
+            for (let k = 0; k < 6; k++) {
+              this.addParticle(target.center + (Math.random() - 0.5) * 1.4, 2.1, CONFIG.WORLD.FLEXO_Z + 0.8, '#4ade80', 0.14, 0.5, 'spark');
+            }
+            break;
+          }
           target.state = 'JAMMED';
           target.jammed = true;
           Audio.playJamBuzzer();
@@ -1302,6 +1528,39 @@ export class SimulationEngine {
       this.cart.activeBed = 1 - this.cart.activeBed;
       Audio.playHydraulicHiss();
       this.addPopup(`BED ${this.cart.activeBed === 0 ? 'A' : 'B'} ACTIVE`, this.cart.x, 2.4, 0, '#c084fc', 0.8);
+    }
+  }
+
+  // Smart Contextual 1-Tap Bay Action (for Mobile / Mouse direct floor tap)
+  handleSmartTapAction(bayId, worldZ = 0) {
+    if (this.cart.transferAnim || !this.isShiftRunning || this.isPaused) return;
+    if (bayId === 0) {
+      if (this.corrugator.isDualKnife && worldZ > -1.0 && this.corrugator.lowerQueue.length > 0) {
+        this.grabFromStacker('lower');
+      } else {
+        this.grabFromStacker('upper');
+      }
+      return;
+    }
+    if (bayId >= 1 && bayId <= 6) {
+      const flexo = this.flexos[bayId - 1];
+      if (worldZ < -0.6) {
+        if (flexo && flexo.isUnlocked && flexo.state === 'JAMMED') {
+          this.addPopup('HOLD [E] / 🔧 FIX!', flexo.center, 2.8, CONFIG.WORLD.FLEXO_Z, '#f87171', 1.0);
+        } else {
+          this.feedToFlexo(bayId - 1);
+        }
+      } else if (worldZ > 1.2) {
+        if (this.cart.stacks.length === 0) {
+          this.pullFromWip(bayId - 1);
+        } else {
+          this.depositToWip(bayId - 1);
+        }
+      }
+      return;
+    }
+    if (bayId === 7) {
+      this.dumpToBaler();
     }
   }
 
@@ -1550,10 +1809,25 @@ export class SimulationEngine {
         Audio.playBalerCrush();
 
         if (stack.isWarped) {
-          const bonus = CONFIG.CORRUGATOR.WARPED_BALER_BONUS;
+          const bonus = this.balerCatchBonus || CONFIG.CORRUGATOR.WARPED_BALER_BONUS;
           this.shiftStats.balerBonuses += bonus;
           this.cash += bonus;
           this.addPopup(`+$${bonus} QC CATCH!`, CONFIG.BAYS[7].center, 3.4, CONFIG.WORLD.BALER_Z, '#4ade80', 1.5);
+
+          if ((this.balerBalePayout || 0) > 0) {
+            this.baler.baleProgress = (this.baler.baleProgress || 0) + 1;
+            if (this.baler.baleProgress >= CONFIG.BALER.BALE_STACK_COUNT) {
+              this.baler.baleProgress = 0;
+              this.shiftStats.balesDispatched++;
+              this.shiftStats.balerBonuses += this.balerBalePayout;
+              this.cash += this.balerBalePayout;
+              Audio.playCashChime();
+              for (let k = 0; k < 10; k++) {
+                this.addParticle(CONFIG.BAYS[7].center + (Math.random() - 0.5) * 1.8, 2.0, CONFIG.WORLD.BALER_Z + 0.5, '#facc15', 0.16, 0.8, 'confetti');
+              }
+              this.addPopup(`BALE DISPATCH +$${this.balerBalePayout}!`, CONFIG.BAYS[7].center, 4.1, CONFIG.WORLD.BALER_Z, '#fde047', 2.0);
+            }
+          }
         } else {
           this.addPopup('SCRAP BALED', CONFIG.BAYS[7].center, 3.4, CONFIG.WORLD.BALER_Z, '#fb923c', 1.0);
         }
@@ -1602,12 +1876,13 @@ export class SimulationEngine {
     }
 
     let bonusCash = 0;
+    const oeeTargetBonus = this.isPeakMode ? CONFIG.PEAK_MODE.OEE_BONUS : CONFIG.OEE.BENCHMARK_BONUS;
     if (overall >= CONFIG.OEE.BENCHMARK_SCORE) {
-      bonusCash = CONFIG.OEE.BENCHMARK_BONUS;
+      bonusCash = oeeTargetBonus;
       this.cash += bonusCash;
     }
 
-    const totalRev = this.shiftStats.grossRevenue + this.shiftStats.jobBonuses + this.shiftStats.rushBonuses + this.shiftStats.balerBonuses + bonusCash;
+    const totalRev = this.shiftStats.grossRevenue + this.shiftStats.jobBonuses + this.shiftStats.rushBonuses + this.shiftStats.campaignBonuses + this.shiftStats.balerBonuses + bonusCash;
     const totalPen = this.shiftStats.downtimePenalty + this.shiftStats.backlogPenalty + this.shiftStats.rushMissedPenalty;
     const netEarnings = Math.max(0, totalRev - totalPen);
     this.shiftStats.netEarnings = netEarnings;
@@ -1625,6 +1900,42 @@ export class SimulationEngine {
     const nextShift = this.shiftNumber + 1;
     if (this.saveData) {
       this.saveData.careerBoxes = (this.saveData.careerBoxes || 0) + this.shiftStats.boxesShipped;
+      const c = Object.assign(this.getDefaultCareerData(), this.saveData.career || {});
+      c.shiftsCompleted += 1;
+      c.totalEarnings = Math.round((c.totalEarnings + netEarnings) * 100) / 100;
+      c.rushesCrushed += (this.shiftStats.rushOrdersCompleted || 0);
+      c.campaignsWon += (this.shiftStats.campaignsCompleted || 0);
+      c.balesDispatched += (this.shiftStats.balesDispatched || 0);
+      c.trailersDispatched += (this.shiftStats.trailersDispatched || 0);
+      if (netEarnings > c.bestShiftEarnings) c.bestShiftEarnings = Math.round(netEarnings * 100) / 100;
+      if (overall > c.bestOee) {
+        c.bestOee = Math.round(overall * 1000) / 1000;
+        c.bestOeeGrade = gradeObj.grade;
+      }
+      if (gradeObj.grade === 'S') c.sRankShifts += 1;
+      if (this.isPeakMode) c.peakShiftsWon += 1;
+
+      const unlockedSet = new Set(c.unlockedBadges || []);
+      const newlyEarned = [];
+      const grant = (id) => {
+        if (!unlockedSet.has(id)) {
+          unlockedSet.add(id);
+          newlyEarned.push(id);
+        }
+      };
+
+      grant('FIRST_SHIFT');
+      if (gradeObj.grade === 'S') grant('OEE_WORLD_CLASS');
+      if ((this.shiftStats.downtimePenalty || 0) === 0 && (this.shiftStats.backlogPenalty || 0) === 0) grant('ZERO_DOWNTIME');
+      if (c.rushesCrushed >= 5) grant('RUSH_CRUSHER');
+      if (c.campaignsWon >= 3) grant('CAMPAIGN_MASTER');
+      if (c.totalEarnings >= 5000) grant('MILLIONAIRE_PLANT');
+      if ((this.upgrades.unlock_flexo || 0) >= 4 && (this.upgrades.wip_lanes || 0) >= 3) grant('FULL_LINEUP');
+      if (this.isPeakMode) grant('PEAK_SURVIVOR');
+
+      c.unlockedBadges = Array.from(unlockedSet);
+      this.shiftStats.newBadges = newlyEarned;
+      this.saveData.career = c;
     }
     this.persistSaveData(nextShift);
 

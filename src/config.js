@@ -161,7 +161,29 @@ export const CONFIG = {
 
   // Baler specs
   BALER: {
-    CRUSH_ANIM_DURATION: 0.8
+    CRUSH_ANIM_DURATION: 0.8,
+    BALE_STACK_COUNT: 3,
+    BALE_PAYOUT_PER_LEVEL: 30,
+    WARPED_BONUS_STEP: 10
+  },
+
+  // Trailer Dock & Plant Split-Order Campaigns & Peak Mode
+  TRAILER: {
+    PALLETS_PER_LOAD: 4,
+    DISPATCH_BONUS: 50
+  },
+
+  CAMPAIGN: {
+    MIN_SHIFT: 2,
+    TRIGGER_TIME_MIN: 32,
+    TRIGGER_TIME_MAX: 50,
+    BONUS_BASE: 220
+  },
+
+  PEAK_MODE: {
+    SPEED_MULT: 1.35,
+    PAYOUT_MULT: 1.35,
+    OEE_BONUS: 350
   },
 
   // Hot Rush Orders & Random Events
@@ -194,7 +216,7 @@ export const CONFIG = {
     ]
   },
 
-  // 14 Upgrades Catalog
+  // 18 Upgrades Catalog
   UPGRADES: [
     {
       id: 'corr_speed',
@@ -307,6 +329,50 @@ export const CONFIG = {
       costs: [110, 220, 400],
       desc: 'Rapid setup tooling cuts Flexo changeover wash-up time (-20%/lvl).',
       effectText: (lvl) => `Changeover: -${lvl * 20}% time`
+    },
+    {
+      id: 'flexo_speed',
+      name: 'Servo Vacuum Feed',
+      maxLevel: 3,
+      costs: [150, 300, 520],
+      desc: 'Upgrades Flexo feed belts for faster converting throughput (+20%/lvl).',
+      effectText: (lvl) => `Flexo Speed: +${lvl * 20}%`
+    },
+    {
+      id: 'anti_jam',
+      name: 'Anti-Jam Optical Sensors',
+      maxLevel: 2,
+      costs: [130, 280],
+      desc: 'Cuts jam clear time (1.2s→0.8s→0.4s) & auto-prevents random jams (40%/75%).',
+      effectText: (lvl) => lvl === 0 ? 'Manual 1.2s Clear' : lvl === 1 ? '0.8s Clear • 40% Save' : '0.4s Clear • 75% Save'
+    },
+    {
+      id: 'baler_compactor',
+      name: 'Heavy-Duty Scrap Compactor',
+      maxLevel: 2,
+      costs: [120, 260],
+      desc: 'Boosts warped QC bonus ($15→$25→$35) & ships compressed bales every 3 catches.',
+      effectText: (lvl) => lvl === 0 ? '+$15 QC Catch' : lvl === 1 ? '+$25 QC • +$30/Bale' : '+$35 QC • +$60/Bale'
+    },
+    {
+      id: 'dock_auto_transfer',
+      name: 'Laser-Guided Dock Sync',
+      maxLevel: 1,
+      costs: [380],
+      desc: 'Automatically feeds matching Flexos or dumps warped stacks when stopped cleanly at a bay.',
+      effectText: (lvl) => lvl > 0 ? 'Auto Dock Sync Active' : 'Manual Only'
     }
+  ],
+
+  // Career Achievement Badges
+  BADGES: [
+    { id: 'FIRST_SHIFT', icon: '🪪', name: 'Rookie Operator', desc: 'Complete your first full shift.' },
+    { id: 'OEE_WORLD_CLASS', icon: '🏆', name: 'World-Class Plant', desc: 'Achieve S-Rank OEE (≥ 90%) on any shift.' },
+    { id: 'ZERO_DOWNTIME', icon: '⚡', name: 'Zero Starvation', desc: 'Finish a shift with $0 downtime & $0 backlog penalties.' },
+    { id: 'RUSH_CRUSHER', icon: '🔥', name: 'Rush Crusher', desc: 'Complete 5 Hot Rush Orders across your career.' },
+    { id: 'CAMPAIGN_MASTER', icon: '📦', name: 'Logistics Chief', desc: 'Complete 3 Plant Split-Order Campaigns.' },
+    { id: 'MILLIONAIRE_PLANT', icon: '💰', name: 'Plant Mogul', desc: 'Earn $5,000+ in cumulative net shift earnings.' },
+    { id: 'FULL_LINEUP', icon: '🏭', name: 'Full 6-Line Fleet', desc: 'Unlock all 6 Flexo lines and all 6 WIP lanes.' },
+    { id: 'PEAK_SURVIVOR', icon: '🚀', name: 'Peak Season Veteran', desc: 'Complete a high-speed Peak Season shift.' }
   ]
 };
